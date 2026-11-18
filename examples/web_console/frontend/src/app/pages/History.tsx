@@ -15,7 +15,9 @@ import {
 
 interface DpRow { id: string; transport_id: string; reg_table: string; addr: string }
 interface HistRow { ts: number; value_num: number | null; value_text: string; quality: string }
-interface HistResp { total: number; rows: HistRow[] }
+interface HistResp { hasMore: boolean; rows: HistRow[] }
+
+const HISTORY_LIMIT = 500;
 
 const COLORS = ["#2563eb", "#16a34a", "#d97706", "#db2777", "#7c3aed"];
 const QUALITY_CLS: Record<string, string> = {
@@ -37,6 +39,7 @@ export function History() {
   const [to, setTo] = useState(() => toLocalInput(Date.now()));
   const [queried, setQueried] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [truncatedPoints, setTruncatedPoints] = useState<string[]>([]);
   // chart: 行 = { ts, [id]: value }；table: 扁平
   const [chart, setChart] = useState<Record<string, number | string>[]>([]);
   const [tableRows, setTableRows] = useState<{ ts: number; id: string; value: string; quality: string }[]>([]);
@@ -59,8 +62,8 @@ export function History() {
     try {
       const settled = await Promise.allSettled(
         selected.map((id) => apiGet<HistResp>(
-          `/data/history?id=${encodeURIComponent(id)}&from=${fromMs}&to=${toMs}&size=500`,
-        ).then((response) => ({ id, rows: response.rows }))),
+          `/data/history?id=${encodeURIComponent(id)}&from=${fromMs}&to=${toMs}&size=${HISTORY_LIMIT}&include_total=false`,
+        ).then((response) => ({ id, rows: response.rows, hasMore: response.hasMore }))),
       );
       const results = settled.flatMap((result) =>
         result.status === "fulfilled" ? [result.value] : [],
@@ -85,6 +88,7 @@ export function History() {
       }
       setChart([...byTs.values()].sort((a, b) => (a.ts as number) - (b.ts as number)));
       setTableRows(flat.sort((a, b) => b.ts - a.ts));
+      setTruncatedPoints(results.filter((result) => result.hasMore).map((result) => result.id));
       setQueried(true);
       const n = results.reduce((s, r) => s + r.rows.length, 0);
       if (n === 0) toast.message("该时间范围暂无历史样本（后端采样每 2s 写入）");
@@ -136,7 +140,7 @@ export function History() {
         actions={
           <>
             <Button size="sm" className="gap-1.5" onClick={runQuery} disabled={loading}>{loading ? <Loader2 className="size-3.5 animate-spin" /> : <Search className="size-3.5" />}查询</Button>
-            <Button variant="outline" size="sm" className="gap-1.5" disabled={!queried || tableRows.length === 0} onClick={csv}><FileDown className="size-3.5" />导出 CSV</Button>
+            <Button variant="outline" size="sm" className="gap-1.5" disabled={loading || !queried || tableRows.length === 0} onClick={csv}><FileDown className="size-3.5" />导出 CSV</Button>
           </>
         }
       />
@@ -169,6 +173,11 @@ export function History() {
           </div>
         ) : (
           <>
+            {truncatedPoints.length > 0 && (
+              <p role="status" className="rounded-md border border-border bg-card px-4 py-3 text-sm text-muted-foreground">
+                以下点位只显示最近 {HISTORY_LIMIT} 条，CSV 也只导出当前结果。需要更早的样本请缩小时间范围：{truncatedPoints.join("、")}
+              </p>
+            )}
             <div className="rounded-md border border-border bg-card p-4">
               <div className="mb-2 text-sm font-medium">趋势图</div>
               <div className="h-80">

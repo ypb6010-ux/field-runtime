@@ -38,17 +38,33 @@ namespace {
 std::chrono::steady_clock::time_point g_start;
 wc::RuntimeHost g_runtime;
 
+std::string quoteSqliteFilename(std::string const& path) {
+    // Drogon prepends "filename=" and then parses a connection string.
+    // Preserve spaces, quotes and Windows path separators for that parser.
+    std::string quoted = "'";
+    for (char ch : path) {
+        if (ch == '\\' || ch == '\'') quoted += '\\';
+        quoted += ch;
+    }
+    quoted += '\'';
+    return quoted;
+}
+
 std::string readFile(std::string const& path) {
     std::ifstream f(path, std::ios::binary);
     if (!f) {
         throw std::runtime_error("cannot open file: " + path);
     }
-    std::ostringstream ss;
-    ss << f.rdbuf();
-    if (!f.eof()) {
+    // Reading the streambuf directly does not set eofbit on the ifstream.
+    std::string contents;
+    char block[4096];
+    while (f.read(block, sizeof block) || f.gcount() > 0) {
+        contents.append(block, static_cast<std::size_t>(f.gcount()));
+    }
+    if (f.bad() || !f.eof()) {
         throw std::runtime_error("cannot read file: " + path);
     }
-    return ss.str();
+    return contents;
 }
 
 // Run the schema through Drogon's own DbClient so it shares the exact same
@@ -82,6 +98,14 @@ void runSchema(std::string const& schemaPath) {
     };
     for (char c : clean) { if (c == ';') flush(); else stmt += c; }
     flush();
+    bool hasServerUnit = false;
+    for (auto const& column : db->execSqlSync("PRAGMA table_info(modbus_servers)")) {
+        if (column["name"].as<std::string>() == "slave_id") hasServerUnit = true;
+    }
+    if (!hasServerUnit) {
+        db->execSqlSync("ALTER TABLE modbus_servers ADD COLUMN slave_id "
+                        "INTEGER NOT NULL DEFAULT 1 CHECK(slave_id BETWEEN 0 AND 255)");
+    }
 }
 
 std::uint16_t parsePort(char const* text) {
@@ -156,7 +180,12 @@ int main(int argc, char** argv) {
     g_start = std::chrono::steady_clock::now();
 
     using namespace drogon;
-    app().createDbClient("sqlite3", "", 0, dbPath, "", "", 1);
+    app().addDbClient(orm::Sqlite3Config{
+        .connectionNumber = 1,
+        .filename = quoteSqliteFilename(dbPath),
+        .name = "default",
+        .timeout = -1,
+    });
     app().registerBeginningAdvice([schema] { runSchema(schema); });
 
     // ── A 系统: GET /api/v1/system/health ──
@@ -184,7 +213,7 @@ int main(int argc, char** argv) {
             } catch (std::exception const& error) {
                 data["db"] = "down";
                 data["status"] = "error";
-                data["error"] = error.what();
+                LOG_ERROR << "health check database unavailable: " << error.what();
                 auto response = ok(std::move(data));
                 response->setStatusCode(k503ServiceUnavailable);
                 cb(response);
@@ -219,6 +248,7 @@ int main(int argc, char** argv) {
                 Json::Value o;
                 o["id"] = d.id; o["value"] = wc::valueToJson(d.value);
                 o["quality"] = d.state; o["ts"] = Json::Int64(d.ts);
+                o["revision"] = Json::UInt64(d.revision);
                 arr.append(o);
             }
             cb(ok(arr));
@@ -231,6 +261,7 @@ int main(int argc, char** argv) {
                 Json::Value o;
                 o["id"] = d.id; o["value"] = wc::valueToJson(d.value);
                 o["quality"] = d.state; o["ts"] = Json::Int64(d.ts);
+                o["revision"] = Json::UInt64(d.revision);
                 cb(ok(o)); return;
             }
             cb(wc::fail(1404, "datapoint not found", k404NotFound));
@@ -266,7 +297,13 @@ int main(int argc, char** argv) {
     app().addListener("0.0.0.0", port);
     std::cout << "web_console backend on http://0.0.0.0:" << port
               << " (db=" << dbPath << ", www=" << wwwRoot << ")" << std::endl;
-    app().run();
+    try {
+        app().run();
+    } catch (std::exception const& error) {
+        std::cerr << "Web Console startup/run failed: " << error.what() << '\n';
+        g_runtime.stop();
+        return EXIT_FAILURE;
+    }
     g_runtime.stop();
     return EXIT_SUCCESS;
 }

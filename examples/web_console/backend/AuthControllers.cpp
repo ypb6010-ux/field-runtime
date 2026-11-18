@@ -12,6 +12,10 @@
 #include <iostream>
 #include <mutex>
 #include <chrono>
+#include <cctype>
+#include <condition_variable>
+#include <deque>
+#include <thread>
 #include <optional>
 #include <span>
 #include <sstream>
@@ -51,6 +55,12 @@ struct LoginAttempt {
 std::mutex g_mtx;
 std::unordered_map<std::string, Session> g_tokens;   // bearer token -> session
 std::unordered_map<std::string, LoginAttempt> g_loginAttempts;
+std::mutex g_credentialMtx;
+struct WsTicket {
+    std::string session;
+    std::chrono::steady_clock::time_point expiresAt;
+};
+std::unordered_map<std::string, WsTicket> g_wsTickets;
 constexpr auto kSessionLifetime = std::chrono::hours(8);
 constexpr std::size_t kMaxSessions = 4096;
 constexpr std::size_t kMaxSessionsPerUser = 20;
@@ -62,6 +72,37 @@ constexpr int kMaxSourceLoginFailures = 20;
 constexpr int kPbkdf2Iterations = 210000;
 constexpr std::size_t kSaltBytes = 16;
 constexpr std::size_t kHashBytes = 32;
+
+class AuthWorkers {
+public:
+    AuthWorkers() {
+        for (int n = 0; n < 2; ++n) workers.emplace_back([this](std::stop_token stop) {
+            for (;;) {
+                std::function<void()> task;
+                {
+                    std::unique_lock guard(mutex);
+                    if (!ready.wait(guard, stop, [this] { return !queue.empty(); })) return;
+                    task = std::move(queue.front());
+                    queue.pop_front();
+                }
+                try { task(); }
+                catch (std::exception const& e) { LOG_ERROR << "auth worker: " << e.what(); }
+            }
+        });
+    }
+    bool submit(std::function<void()> task) {
+        std::lock_guard guard(mutex);
+        if (queue.size() >= 8) return false;
+        queue.push_back(std::move(task));
+        ready.notify_one();
+        return true;
+    }
+private:
+    std::mutex mutex;
+    std::condition_variable_any ready;
+    std::deque<std::function<void()>> queue;
+    std::vector<std::jthread> workers;
+};
 
 std::string hex(std::span<unsigned char const> bytes) {
     std::ostringstream out;
@@ -100,12 +141,12 @@ std::optional<std::vector<unsigned char>> unhex(std::string const& text) {
 bool verifyPassword(std::string const& password,
                     std::string const& stored,
                     bool& legacy) {
-    legacy = stored.rfind("pbkdf2_sha256$", 0) != 0;
-    if (legacy) {
-        auto const candidate = utils::getMd5(password);
-        return candidate.size() == stored.size()
-            && CRYPTO_memcmp(candidate.data(), stored.data(), stored.size()) == 0;
-    }
+    legacy = stored.starts_with("pbkdf2_md5$");
+    if (!legacy && !stored.starts_with("pbkdf2_sha256$")) return false;
+    auto input = legacy ? utils::getMd5(password) : password;
+    if (legacy) std::transform(input.begin(), input.end(), input.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
     auto const first = stored.find('$');
     auto const second = stored.find('$', first + 1);
     auto const third = stored.find('$', second + 1);
@@ -132,8 +173,8 @@ bool verifyPassword(std::string const& password,
     }
     std::array<unsigned char, kHashBytes> actual{};
     if (PKCS5_PBKDF2_HMAC(
-            password.data(),
-            static_cast<int>(password.size()),
+            input.data(),
+            static_cast<int>(input.size()),
             salt->data(),
             static_cast<int>(salt->size()),
             iterations,
@@ -159,9 +200,6 @@ std::set<std::string> permsForRole(std::string const& role) {
 std::string bearer(HttpRequestPtr const& req) {
     auto h = req->getHeader("authorization");
     if (h.rfind("Bearer ", 0) == 0) return h.substr(7);
-    if (req->path().rfind("/ws/", 0) == 0) {
-        return req->getParameter("token");  // WS handshake convenience
-    }
     return {};
 }
 
@@ -182,37 +220,50 @@ void purgeLoginAttemptsLocked(
     });
 }
 
-bool loginBlocked(std::string const& username) {
+bool admitLogin(std::string const& user, std::string const& source) {
     std::lock_guard lock(g_mtx);
     auto const now = std::chrono::steady_clock::now();
-    purgeLoginAttemptsLocked(now);
-    auto const found = g_loginAttempts.find(username);
-    return found != g_loginAttempts.end()
-        && found->second.blockedUntil > now;
+    static auto nextSweep = now;
+    static auto globalWindow = now;
+    static int globalCount = 0;
+    if (now >= nextSweep) {
+        purgeLoginAttemptsLocked(now);
+        nextSweep = now + std::chrono::seconds(10);
+    }
+    if (now - globalWindow >= std::chrono::seconds(1)) {
+        globalWindow = now;
+        globalCount = 0;
+    }
+    if (globalCount >= 16) return false;
+    auto const missing = std::size_t(!g_loginAttempts.contains(user))
+                       + std::size_t(!g_loginAttempts.contains(source));
+    if (g_loginAttempts.size() + missing > kMaxLoginAttemptEntries) return false;
+    for (auto const* key : {&source, &user}) {
+        auto found = g_loginAttempts.find(*key);
+        if (found != g_loginAttempts.end() && found->second.blockedUntil > now) return false;
+    }
+    for (auto const* key : {&source, &user}) {
+        auto& attempt = g_loginAttempts[*key];
+        if (attempt.windowStart.time_since_epoch().count() == 0
+            || now - attempt.windowStart >= kLoginWindow) {
+            attempt = {0, now, {}};
+        }
+        if (++attempt.failures >= (key == &user ? kMaxLoginFailures : kMaxSourceLoginFailures))
+            attempt.blockedUntil = now + kLoginBlock;
+    }
+    ++globalCount; // Reserve capacity before submitting any hash or DB work.
+    return true;
 }
 
-void recordLoginFailure(std::string const& key, int maximumFailures) {
-    std::lock_guard lock(g_mtx);
-    auto const now = std::chrono::steady_clock::now();
-    purgeLoginAttemptsLocked(now);
-    if (g_loginAttempts.size() >= kMaxLoginAttemptEntries
-        && !g_loginAttempts.contains(key)) {
-        g_loginAttempts.erase(g_loginAttempts.begin());
-    }
-    auto& attempt = g_loginAttempts[key];
-    if (attempt.windowStart.time_since_epoch().count() == 0
-        || now - attempt.windowStart > kLoginWindow) {
-        attempt.windowStart = now;
-        attempt.failures = 0;
-    }
-    if (++attempt.failures >= maximumFailures) {
-        attempt.blockedUntil = now + kLoginBlock;
-    }
-}
-
-void clearLoginFailures(std::string const& username) {
+void finishSuccessfulLogin(std::string const& username, std::string const& source) {
     std::lock_guard lock(g_mtx);
     g_loginAttempts.erase(username);
+    auto const found = g_loginAttempts.find(source);
+    if (found != g_loginAttempts.end() && found->second.failures > 0) {
+        // Return only this successful attempt's reservation, not failures
+        // accumulated by other accounts behind the same address.
+        if (--found->second.failures < kMaxSourceLoginFailures) found->second.blockedUntil = {};
+    }
 }
 
 std::string requiredWritePermission(std::string const& path) {
@@ -238,6 +289,7 @@ std::string requiredWritePermission(std::string const& path) {
         return "data:write";
     }
     if (path == "/api/v1/control/write"
+        || path == "/api/v1/control/transports/reconnect"
         || path == "/api/v1/control/routes/activate") {
         return "data:write";
     }
@@ -318,13 +370,42 @@ void invalidateSessionsForUser(std::string const& username) {
 }
 
 bool isSessionTokenValid(std::string const& token) {
+    return sessionHasPermission(token, "data:read");
+}
+
+bool sessionHasPermission(std::string const& token, std::string const& permission) {
     if (token.empty()) return false;
     std::lock_guard lock(g_mtx);
-    purgeExpiredSessionsLocked();
-    return g_tokens.contains(token);
+    auto const it = g_tokens.find(token);
+    return it != g_tokens.end() && it->second.expiresAt > std::chrono::steady_clock::now()
+        && it->second.perms.contains(permission);
+}
+
+bool postAuthWork(std::function<void()> work) {
+    static AuthWorkers workers;
+    return workers.submit(std::move(work));
+}
+
+std::mutex& credentialWriteMutex() { return g_credentialMtx; }
+
+bool admitPasswordStepUp(std::string const& actor, std::string const& source) {
+    return !actor.empty() && admitLogin("step-up:" + actor, "step-up-ip:" + source);
+}
+
+bool verifyAccountPassword(std::string const& username, std::string const& password) {
+    auto const row = app().getDbClient()->execSqlSync(
+        "SELECT password_hash FROM users WHERE username=$1 AND enabled=1", username);
+    bool legacy = false;
+    return !row.empty() && verifyPassword(password, row[0]["password_hash"].as<std::string>(), legacy);
 }
 
 void registerAuth() {
+    app().getLoop()->runEvery(30, [] {
+        std::lock_guard lk(g_mtx);
+        purgeExpiredSessionsLocked();
+        auto const now = std::chrono::steady_clock::now();
+        std::erase_if(g_wsTickets, [now](auto const& item) { return item.second.expiresAt <= now; });
+    });
     // Bootstrap a single administrator on first run. Prefer an explicit
     // environment secret; otherwise print a one-time random password.
     app().registerBeginningAdvice([] {
@@ -345,6 +426,23 @@ void registerAuth() {
                         << "FieldRuntime Console initial login: admin / "
                         << password
                         << "\nChange the password after first login.\n";
+                }
+            } else {
+                // Remove bare MD5 at rest without changing any passwords.
+                // On the next successful login upgrade again, from the real password.
+                auto const entries = db->execSqlSync("SELECT id,password_hash FROM users");
+                for (auto const& row : entries) {
+                    auto const old = row["password_hash"].as<std::string>();
+                    if (old.size() != 32 || old.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos)
+                        continue;
+                    auto normalized = old;
+                    std::transform(normalized.begin(), normalized.end(), normalized.begin(), [](unsigned char c) {
+                        return static_cast<char>(std::tolower(c));
+                    });
+                    auto wrapped = makePasswordHash(normalized);
+                    wrapped.replace(0, std::string("pbkdf2_sha256").size(), "pbkdf2_md5");
+                    db->execSqlSync("UPDATE users SET password_hash=$1 WHERE id=$2 AND password_hash=$3",
+                                    wrapped, row["id"].as<std::int64_t>(), old);
                 }
             }
         } catch (std::exception const& error) {
@@ -426,12 +524,29 @@ void registerAuth() {
     app().registerPreRoutingAdvice(
         [](HttpRequestPtr const& req, AdviceCallback&& stop, AdviceChainCallback&& pass) {
             if (whitelisted(req->path(), req->method())) { pass(); return; }
+            if (req->path() == "/ws/stream") {
+                std::string token;
+                {
+                    std::lock_guard lk(g_mtx);
+                    if (auto it = g_wsTickets.find(req->getParameter("ticket")); it != g_wsTickets.end()) {
+                        if (it->second.expiresAt > std::chrono::steady_clock::now())
+                            token = std::move(it->second.session);
+                        g_wsTickets.erase(it);
+                    }
+                }
+                if (!isSessionTokenValid(token)) {
+                    stop(fail(2001, "invalid stream ticket", k401Unauthorized));
+                    return;
+                }
+                req->attributes()->insert("auth_ws_session", std::move(token));
+                pass();
+                return;
+            }
             Session sess;
             {
                 std::lock_guard lk(g_mtx);
-                purgeExpiredSessionsLocked();
                 auto it = g_tokens.find(bearer(req));
-                if (it == g_tokens.end()) {
+                if (it == g_tokens.end() || it->second.expiresAt <= std::chrono::steady_clock::now()) {
                     stop(fail(2001, "unauthorized", k401Unauthorized));
                     return;
                 }
@@ -477,41 +592,43 @@ void registerAuth() {
             auto const usernameAttemptKey = "user:" + u;
             auto const sourceAttemptKey =
                 "source:" + req->peerAddr().toIp();
-            if (loginBlocked(usernameAttemptKey)
-                || loginBlocked(sourceAttemptKey)) {
+            if (!admitLogin(usernameAttemptKey, sourceAttemptKey)) {
                 cb(fail(
                     2005,
                     "too many failed login attempts; try again later",
                     k429TooManyRequests));
                 return;
             }
+            auto reply = std::make_shared<std::function<void(HttpResponsePtr const&)>>(std::move(cb));
+            bool const queued = postAuthWork([reply, u, pw, usernameAttemptKey,
+                                              sourceAttemptKey, dummyPasswordHash]() {
+            auto const& cb = *reply;
             try {
                 auto r = app().getDbClient()->execSqlSync(
                     "SELECT password_hash,role_id FROM users WHERE username=$1 AND enabled=1", u);
+                auto const hash = r.empty() ? std::string{} : r[0]["password_hash"].as<std::string>();
                 bool legacy = false;
                 bool const valid = verifyPassword(
                     pw,
-                    r.empty()
-                        ? dummyPasswordHash
-                        : r[0]["password_hash"].as<std::string>(),
+                    hash.starts_with("pbkdf2_") ? hash : dummyPasswordHash,
                     legacy);
-                if (r.empty() || !valid) {
-                    recordLoginFailure(
-                        usernameAttemptKey,
-                        kMaxLoginFailures);
-                    recordLoginFailure(
-                        sourceAttemptKey,
-                        kMaxSourceLoginFailures);
+                if (r.empty() || !hash.starts_with("pbkdf2_") || !valid) {
                     cb(fail(2002, "bad credentials", k401Unauthorized));
                     return;
                 }
-                clearLoginFailures(usernameAttemptKey);
-                clearLoginFailures(sourceAttemptKey);
+                auto const upgradedHash = legacy ? makePasswordHash(pw) : std::string{};
+                std::lock_guard credentialLock(g_credentialMtx);
+                r = app().getDbClient()->execSqlSync(
+                    "SELECT password_hash,role_id FROM users WHERE username=$1 AND enabled=1", u);
+                if (r.empty() || hash != r[0]["password_hash"].as<std::string>()) {
+                    cb(fail(2002, "bad credentials", k401Unauthorized));
+                    return;
+                }
+                finishSuccessfulLogin(usernameAttemptKey, sourceAttemptKey);
                 if (legacy) {
                     app().getDbClient()->execSqlSync(
-                        "UPDATE users SET password_hash=$1 WHERE username=$2",
-                        makePasswordHash(pw),
-                        u);
+                        "UPDATE users SET password_hash=$1 WHERE username=$2 AND password_hash=$3",
+                        upgradedHash, u, hash);
                 }
                 std::string const role = r[0]["role_id"].as<std::string>();
                 auto perms = permsForRole(role);
@@ -565,16 +682,45 @@ void registerAuth() {
                 user["permissions"] = pa;
                 Json::Value data; data["accessToken"] = token; data["user"] = user;
                 cb(ok(data));
-            } catch (DrogonDbException const& e) { cb(fail(4000, e.base().what(), k500InternalServerError)); }
+            } catch (DrogonDbException const& e) { cb(internalError(e.base().what())); }
+              catch (std::exception const& e) { cb(internalError(e.what())); }
+            });
+            if (!queued) (*reply)(fail(2005, "authentication is busy", k503ServiceUnavailable));
         }, {Post});
 
+    app().registerHandler("/api/v1/auth/ws-ticket",
+        [](HttpRequestPtr const& req, std::function<void(HttpResponsePtr const&)>&& cb) {
+            auto const token = bearer(req);
+            if (!isSessionTokenValid(token)) {
+                cb(fail(2003, "stream permission required", k403Forbidden));
+                return;
+            }
+            try {
+                auto const ticket = randomSecret(32);
+                {
+                    std::lock_guard lk(g_mtx);
+                    if (g_wsTickets.size() >= 1024) {
+                        cb(fail(2004, "stream ticket capacity reached", k503ServiceUnavailable));
+                        return;
+                    }
+                    g_wsTickets.emplace(ticket, WsTicket{
+                        token, std::chrono::steady_clock::now() + std::chrono::seconds(20)});
+                }
+                Json::Value body;
+                body["ticket"] = ticket;
+                auto response = ok(std::move(body));
+                response->addHeader("Cache-Control", "no-store");
+                cb(response);
+            } catch (std::exception const& e) { cb(internalError(e.what())); }
+        }, {Post});
     // GET /api/v1/auth/me
     app().registerHandler("/api/v1/auth/me",
         [](HttpRequestPtr const& req, std::function<void(HttpResponsePtr const&)>&& cb) {
             std::lock_guard lk(g_mtx);
-            purgeExpiredSessionsLocked();
             auto it = g_tokens.find(bearer(req));
-            if (it == g_tokens.end()) { cb(fail(2001, "unauthorized", k401Unauthorized)); return; }
+            if (it == g_tokens.end() || it->second.expiresAt <= std::chrono::steady_clock::now()) {
+                cb(fail(2001, "unauthorized", k401Unauthorized)); return;
+            }
             Json::Value user; user["username"] = it->second.username; user["role"] = it->second.role;
             Json::Value pa(Json::arrayValue);
             for (auto const& p : it->second.perms) pa.append(p);

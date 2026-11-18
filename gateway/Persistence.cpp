@@ -3,6 +3,7 @@
 #include "Persistence.h"
 
 #include <algorithm>
+#include <memory>
 #include <sqlite3.h>
 #include <utility>
 
@@ -107,33 +108,46 @@ PersistenceConfig const& Persistence::config() const {
     return m_config;
 }
 
-std::optional<std::int64_t> Persistence::insertTelemetry(std::string const& dpId,
-                                                         dp::Value const& value,
-                                                         dp::DpState state,
-                                                         dp::Timestamp timestamp,
-                                                         std::string& error) {
+bool Persistence::insertTelemetry(std::span<TelemetrySample const> samples,
+                                  std::string& error) {
     error.clear();
-    if (!enabled()) return std::nullopt;
+    if (!enabled()) return false;
+    if (samples.empty()) return true;
     sqlite3_stmt* stmt = nullptr;
     char const* sql =
         "INSERT INTO telemetry(dp_id,value,quality,ts,published) VALUES(?,?,?,?,0);";
     if (sqlite3_prepare_v2(m_db, sql, -1, &stmt, nullptr) != SQLITE_OK) {
         error = sqliteError(m_db);
-        return std::nullopt;
+        return false;
     }
 
-    auto const valueText = json::value(value);
-    auto const quality = json::dpState(state);
-    bindText(stmt, 1, dpId);
-    bindText(stmt, 2, valueText);
-    bindText(stmt, 3, quality);
-    sqlite3_bind_int64(stmt, 4, sqlite3_int64(json::timestampMs(timestamp)));
-
-    bool const ok = sqlite3_step(stmt) == SQLITE_DONE;
-    if (!ok) error = sqliteError(m_db);
-    sqlite3_finalize(stmt);
-    if (!ok) return std::nullopt;
-    return std::int64_t(sqlite3_last_insert_rowid(m_db));
+    std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)> statement(stmt, sqlite3_finalize);
+    if (!exec("BEGIN IMMEDIATE;", error)) return false;
+    auto rollback = [this] { sqlite3_exec(m_db, "ROLLBACK;", nullptr, nullptr, nullptr); };
+    try {
+        for (auto const& sample : samples) {
+            auto const value = json::value(sample.value);
+            auto const quality = json::dpState(sample.state);
+            bindText(stmt, 1, sample.id);
+            bindText(stmt, 2, value);
+            bindText(stmt, 3, quality);
+            sqlite3_bind_int64(stmt, 4, sqlite3_int64(json::timestampMs(sample.timestamp)));
+            if (sqlite3_step(stmt) != SQLITE_DONE) {
+                error = sqliteError(m_db);
+                sqlite3_reset(stmt);
+                rollback();
+                return false;
+            }
+            sqlite3_reset(stmt);
+        }
+        if (exec("COMMIT;", error)) return true;
+    } catch (...) {
+        sqlite3_reset(stmt);
+        rollback();
+        throw;
+    }
+    rollback();
+    return false;
 }
 
 bool Persistence::markPublished(std::int64_t rowId, std::string& error) {

@@ -91,6 +91,7 @@ CREATE TABLE IF NOT EXISTS modbus_servers (
     name           TEXT NOT NULL DEFAULT '',
     listen_address TEXT NOT NULL DEFAULT '0.0.0.0',
     listen_port    INTEGER NOT NULL CHECK(listen_port BETWEEN 1 AND 65535),
+    slave_id       INTEGER NOT NULL DEFAULT 1 CHECK(slave_id BETWEEN 0 AND 255),
     max_clients    INTEGER NOT NULL DEFAULT 4 CHECK(max_clients > 0),
     range_start    INTEGER NOT NULL DEFAULT 0 CHECK(range_start >= 0),
     range_count    INTEGER NOT NULL DEFAULT 1 CHECK(range_count > 0),

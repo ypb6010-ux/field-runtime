@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cstdint>
+#include <chrono>
 #include <string>
 
 #include "core/log/ILogSink.h"
@@ -17,7 +18,7 @@ namespace core::gateway {
 //
 // Thread model: the Logger fans every record out on its single dispatch thread,
 // so write()/flush() are never reentrant. This sink therefore owns its OWN
-// sqlite connection (separate from Persistence, which is used on the io thread)
+// sqlite connection (separate from the telemetry writer's Persistence connection)
 // and opens it lazily on the first write — i.e. on the dispatch thread that will
 // use it. That keeps one connection per thread and sidesteps cross-thread reuse;
 // WAL + busy_timeout absorb the brief writer overlap with the telemetry path.
@@ -49,7 +50,8 @@ private:
     int m_maxRows;
     sqlite3* m_db = nullptr;
     sqlite3_stmt* m_insert = nullptr;
-    bool m_failed = false;
+    std::chrono::steady_clock::time_point m_retryOpenAt{};
+    std::string m_openError;
     std::uint64_t m_inserts = 0;
 };
 

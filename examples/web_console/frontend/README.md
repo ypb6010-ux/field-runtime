@@ -17,6 +17,7 @@ npm run dev
 ```powershell
 npm ci
 npm run build
+npm run typecheck # 独立 TypeScript 检查；也可以用 npm run check 执行两项
 ```
 
 产物位于 `dist`，可作为 `web_console_backend` 的第三个参数由 Drogon 直接托管。

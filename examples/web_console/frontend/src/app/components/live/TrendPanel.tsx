@@ -132,7 +132,7 @@ export function TrendPanel({ points, wsState, onRemove, history }: TrendPanelPro
         ) : (
           <div className="h-64 w-full px-2 py-2">
             <ResponsiveContainer width="100%" height="100%">
-              <AreaChart margin={{ top: 4, right: 8, left: -12, bottom: 0 }}>
+              <AreaChart data={series[0].data} margin={{ top: 4, right: 8, left: -12, bottom: 0 }}>
                 <defs>
                   {series.map(({ dp, color }) => (
                     <linearGradient key={dp.id} id={`g-${dp.id}`} x1="0" y1="0" x2="0" y2="1">
@@ -144,7 +144,6 @@ export function TrendPanel({ points, wsState, onRemove, history }: TrendPanelPro
                 <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" vertical={false} />
                 <XAxis
                   dataKey="t"
-                  data={series[0].data}
                   tick={{ fontSize: 10, fill: "var(--muted-foreground)" }}
                   interval="preserveStartEnd"
                   axisLine={false}

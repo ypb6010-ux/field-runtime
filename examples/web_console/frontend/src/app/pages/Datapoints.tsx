@@ -1,3 +1,4 @@
+import { useMutationGate } from "../useMutationGate";
 import { useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 import { Plus, RefreshCw, Pencil, Trash2, Loader2, AlertCircle } from "lucide-react";
@@ -54,6 +55,7 @@ interface Form {
 const EMPTY_FORM: Form = { id: "", transport_id: "", reg_table: "HR", addr: 0, type: "U16", word_order: "hi_lo", scale: 1, codec_id: "", kind: "Status", enabled: true };
 
 export function Datapoints({ canWrite = true, onDraftIncrement }: { canWrite?: boolean; onDraftIncrement?: () => void }) {
+  const mutation = useMutationGate();
   const [rows, setRows] = useState<DpRow[]>([]);
   const [transports, setTransports] = useState<TpRow[]>([]);
   const [codecs, setCodecs] = useState<CodecRow[]>([]);
@@ -122,6 +124,7 @@ export function Datapoints({ canWrite = true, onDraftIncrement }: { canWrite?: b
       return;
     }
     const body = { ...form, enabled: form.enabled ? 1 : 0 };
+    if (!canWrite || !mutation.start()) return;
     try {
       if (drawer.mode === "create") await apiPost("/datapoints", body);
       else await apiPut(`/datapoints/${encodeURIComponent(form.id)}`, body);
@@ -130,11 +133,14 @@ export function Datapoints({ canWrite = true, onDraftIncrement }: { canWrite?: b
       toast.success("已保存，需到 Config & Apply 发布后生效");
       load();
     } catch (e) { toast.error(e instanceof Error ? e.message : "保存失败"); }
+    finally { mutation.finish(); }
   }
   async function doDelete() {
     if (!del) return;
+    if (!canWrite || !mutation.start()) return;
     try { await apiDelete(`/datapoints/${encodeURIComponent(del.id)}`); setDel(null); onDraftIncrement?.(); toast.success("已删除"); load(); }
     catch (e) { toast.error(e instanceof Error ? e.message : "删除失败"); }
+    finally { mutation.finish(); }
   }
 
   function editCodec(codec: CodecRow) {
@@ -159,6 +165,7 @@ export function Datapoints({ canWrite = true, onDraftIncrement }: { canWrite?: b
       return;
     }
     let map: unknown;
+    if (!canWrite || !mutation.start()) return;
     try {
       map = JSON.parse(codecForm.mapText);
     } catch {
@@ -195,10 +202,12 @@ export function Datapoints({ canWrite = true, onDraftIncrement }: { canWrite?: b
     } catch (codecError) {
       toast.error(codecError instanceof Error ? codecError.message : "字典保存失败");
     }
+    finally { mutation.finish(); }
   }
 
   async function deleteCodec() {
     if (!codecDel) return;
+    if (!canWrite || !mutation.start()) return;
     try {
       await apiDelete(`/codecs/${encodeURIComponent(codecDel.id)}`);
       setCodecDel(null);
@@ -208,6 +217,7 @@ export function Datapoints({ canWrite = true, onDraftIncrement }: { canWrite?: b
     } catch (codecError) {
       toast.error(codecError instanceof Error ? codecError.message : "字典删除失败");
     }
+    finally { mutation.finish(); }
   }
 
   const tpName = (id: string) => transports.find((t) => t.id === id)?.name || transports.find((t) => t.id === id)?.id || id;
@@ -335,7 +345,7 @@ export function Datapoints({ canWrite = true, onDraftIncrement }: { canWrite?: b
           </div>
           <SheetFooter className="flex-row justify-end gap-2">
             <Button variant="outline" onClick={() => setDrawer((d) => ({ ...d, open: false }))}>取消</Button>
-            <Button onClick={save} disabled={!form.id || !form.transport_id}>保存草稿</Button>
+            <Button onClick={save} disabled={mutation.busy || !form.id || !form.transport_id}>保存草稿</Button>
           </SheetFooter>
         </SheetContent>
       </Sheet>
@@ -350,7 +360,7 @@ export function Datapoints({ canWrite = true, onDraftIncrement }: { canWrite?: b
           </DialogHeader>
           <DialogFooter>
             <Button variant="outline" onClick={() => setDel(null)}>取消</Button>
-            <Button variant="destructive" onClick={doDelete}>确认删除</Button>
+            <Button disabled={mutation.busy} variant="destructive" onClick={doDelete}>确认删除</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
@@ -427,7 +437,7 @@ export function Datapoints({ canWrite = true, onDraftIncrement }: { canWrite?: b
             {codecForm ? (
               <>
                 <Button variant="outline" onClick={() => setCodecForm(null)}>返回列表</Button>
-                <Button onClick={saveCodec} disabled={!codecForm.id.trim()}>保存字典</Button>
+                <Button onClick={saveCodec} disabled={mutation.busy || !codecForm.id.trim()}>保存字典</Button>
               </>
             ) : (
               <>
@@ -458,7 +468,7 @@ export function Datapoints({ canWrite = true, onDraftIncrement }: { canWrite?: b
           </DialogHeader>
           <DialogFooter>
             <Button variant="outline" onClick={() => setCodecDel(null)}>取消</Button>
-            <Button variant="destructive" onClick={deleteCodec}>确认删除</Button>
+            <Button disabled={mutation.busy} variant="destructive" onClick={deleteCodec}>确认删除</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>

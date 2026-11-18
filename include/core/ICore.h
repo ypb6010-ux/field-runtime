@@ -32,6 +32,8 @@ public:
 
     virtual ~ICore() = default;
 
+    // Qt lifecycle calls belong to the Core's owning thread. Object references
+    // returned by the graph accessors are valid until a successful reload.
     virtual std::expected<void, config::ValidationErrors>
             loadConfig(std::string const& tomlPath) = 0;
     virtual std::expected<void, config::ValidationErrors>

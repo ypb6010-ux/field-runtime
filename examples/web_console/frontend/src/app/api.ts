@@ -38,10 +38,15 @@ interface Envelope<T> {
 }
 
 export async function api<T = unknown>(path: string, opts: RequestInit = {}): Promise<T> {
-  const headers: Record<string, string> = { ...(opts.headers as Record<string, string>) };
-  if (opts.body && !headers["Content-Type"]) headers["Content-Type"] = "application/json";
+  const headers = new Headers(opts.headers);
+  if (opts.body && !headers.has("Content-Type")) headers.set("Content-Type", "application/json");
   const tok = getToken();
-  if (tok) headers["Authorization"] = `Bearer ${tok}`;
+  if (tok) headers.set("Authorization", `Bearer ${tok}`);
+  const invalidate = () => {
+    if (!tok || path === "/auth/login" || getToken() !== tok) return;
+    clearToken();
+    window.dispatchEvent(new Event("field-console:unauthorized"));
+  };
 
   let resp: Response;
   const controller = opts.signal ? null : new AbortController();
@@ -60,17 +65,16 @@ export async function api<T = unknown>(path: string, opts: RequestInit = {}): Pr
     if (timeout !== undefined) window.clearTimeout(timeout);
   }
 
+  if (resp.status === 401) invalidate();
   let env: Envelope<T>;
   try {
     env = (await resp.json()) as Envelope<T>;
   } catch {
     throw new ApiError(-1, `HTTP ${resp.status}`, resp.status);
   }
-  if (env.code !== 0) {
-    if (resp.status === 401 || env.code === 2001) {
-      clearToken();
-      window.dispatchEvent(new Event("field-console:unauthorized"));
-    }
+  if (!env || typeof env.code !== "number") throw new ApiError(-1, `HTTP ${resp.status}`, resp.status);
+  if (!resp.ok || env.code !== 0) {
+    if (env.code === 2001) invalidate();
     throw new ApiError(env.code, env.message || `error ${env.code}`, resp.status);
   }
   return env.data;
@@ -79,14 +83,15 @@ export async function api<T = unknown>(path: string, opts: RequestInit = {}): Pr
 export const apiGet = <T = unknown>(p: string) => api<T>(p);
 export const apiPost = <T = unknown>(p: string, body?: unknown) =>
   api<T>(p, { method: "POST", body: body !== undefined ? JSON.stringify(body) : undefined });
-export const apiPut = <T = unknown>(p: string, body?: unknown) =>
-  api<T>(p, { method: "PUT", body: JSON.stringify(body ?? {}) });
+export const apiPut = <T = unknown>(p: string, body?: unknown, headers?: HeadersInit) =>
+  api<T>(p, { method: "PUT", body: JSON.stringify(body ?? {}), headers });
 export const apiDelete = <T = unknown>(p: string) => api<T>(p, { method: "DELETE" });
 
 // ---- WebSocket 实时流 ----
 export interface WsSnapshot {
   type: string;
-  datapoints?: { id: string; value: unknown; quality: string; ts: number }[];
+  sequence?: number;
+  datapoints?: { id: string; value: unknown; quality: string; ts: number; revision?: number }[];
   transports?: { id: string; kind: string; state: string }[];
 }
 
@@ -112,6 +117,7 @@ export function connectStream({
   let retryCount = 0;
   let retryTimer: number | undefined;
   let heartbeatTimer: number | undefined;
+  let attempt = 0;
 
   const clearTimers = () => {
     if (retryTimer !== undefined) window.clearTimeout(retryTimer);
@@ -130,15 +136,26 @@ export function connectStream({
     }, delay);
   };
 
-  const open = () => {
+  const open = async () => {
     if (stopped) return;
     clearTimers();
     onState?.(retryCount === 0 ? "connecting" : "reconnecting");
     const proto = location.protocol === "https:" ? "wss" : "ws";
     const token = getToken();
-    const ws = new WebSocket(
-      `${proto}://${location.host}/ws/stream${token ? `?token=${encodeURIComponent(token)}` : ""}`,
-    );
+    const current = ++attempt;
+    if (!token) { onState?.("disconnected"); return; }
+    let ws: WebSocket;
+    try {
+      const { ticket } = await apiPost<{ ticket: string }>("/auth/ws-ticket");
+      if (stopped || attempt !== current || getToken() !== token) return;
+      ws = new WebSocket(`${proto}://${location.host}/ws/stream?ticket=${encodeURIComponent(ticket)}`);
+    } catch (error) {
+      if (stopped || current !== attempt) return;
+      if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
+        onState?.("disconnected");
+      } else scheduleReconnect();
+      return;
+    }
     socket = ws;
     ws.onopen = () => {
       if (socket !== ws || stopped) return;
@@ -155,7 +172,11 @@ export function connectStream({
       if (socket !== ws || stopped) return;
       try {
         const message = JSON.parse(String(event.data)) as WsSnapshot;
-        if (message.type === "snapshot") onSnapshot(message);
+        if (message.type === "snapshot") {
+          onSnapshot(message);
+          if (typeof message.sequence === "number" && ws.readyState === WebSocket.OPEN)
+            ws.send(JSON.stringify({ op: "ack_snapshot", sequence: message.sequence }));
+        }
       } catch {
         // Ignore malformed server frames; the next valid snapshot is authoritative.
       }
@@ -174,6 +195,7 @@ export function connectStream({
   return {
     close: () => {
       stopped = true;
+      ++attempt;
       clearTimers();
       socket?.close();
       socket = null;
@@ -181,6 +203,7 @@ export function connectStream({
     },
     reconnect: () => {
       stopped = false;
+      ++attempt;
       clearTimers();
       socket?.close();
       socket = null;

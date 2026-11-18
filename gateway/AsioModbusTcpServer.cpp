@@ -92,12 +92,14 @@ std::expected<void, std::string> AsioModbusTcpServer::connect() {
     }
 
     m_state.store(transport::ConnectionState::Connected, std::memory_order_release);
+    m_run = std::make_shared<int>(0);
     startAccept();
     return {};
 }
 
 void AsioModbusTcpServer::disconnect() {
     std::lock_guard lk(m_mtx);
+    m_run.reset();
     if (m_scheduler) m_scheduler->stopAsync();
     closeAllLocked();
     m_state.store(transport::ConnectionState::Disconnected, std::memory_order_release);
@@ -140,8 +142,9 @@ void AsioModbusTcpServer::setWriteAuthorizer(WriteAuthorizer authorizer) {
 void AsioModbusTcpServer::startAccept() {
     if (!m_acceptor || state() != transport::ConnectionState::Connected) return;
     auto socket = std::make_shared<TcpSocket>(*m_io);
-    m_acceptor->async_accept(*socket, [this, socket](gateway_error_code const& ec) {
-        if (state() != transport::ConnectionState::Connected) return;
+    m_acceptor->async_accept(*socket, [this, run = std::weak_ptr<int>(m_run), socket]
+                             (gateway_error_code const& ec) {
+        if (run.expired()) return;
         if (!ec) {
             bool accepted = false;
             {
@@ -167,7 +170,9 @@ void AsioModbusTcpServer::startAccept() {
 void AsioModbusTcpServer::startReadHeader(std::shared_ptr<TcpSocket> socket) {
     auto header = std::make_shared<std::array<std::uint8_t, 7>>();
     gateway_asio::async_read(*socket, gateway_asio::buffer(*header),
-        [this, socket, header](gateway_error_code const& ec, std::size_t) {
+        [this, run = std::weak_ptr<int>(m_run), socket, header]
+        (gateway_error_code const& ec, std::size_t) {
+            if (run.expired()) return;
             if (ec || state() != transport::ConnectionState::Connected) {
                 removeClient(socket);
                 return;
@@ -188,7 +193,9 @@ void AsioModbusTcpServer::startReadBody(
     auto adu = std::make_shared<std::vector<std::uint8_t>>(header->begin(), header->end());
     adu->resize(6 + length);
     gateway_asio::async_read(*socket, gateway_asio::buffer(adu->data() + 7, length - 1),
-        [this, socket, adu](gateway_error_code const& ec, std::size_t) {
+        [this, run = std::weak_ptr<int>(m_run), socket, adu]
+        (gateway_error_code const& ec, std::size_t) {
+            if (run.expired()) return;
             if (ec || state() != transport::ConnectionState::Connected) {
                 removeClient(socket);
                 return;
@@ -200,7 +207,8 @@ void AsioModbusTcpServer::startReadBody(
                 return;
             }
             gateway_asio::async_write(*socket, gateway_asio::buffer(*response),
-                [this, socket, response](gateway_error_code const& writeEc, std::size_t) {
+                [this, run, socket, response](gateway_error_code const& writeEc, std::size_t) {
+                    if (run.expired()) return;
                     if (!writeEc) {
                         startReadHeader(socket);
                     } else {
@@ -220,6 +228,10 @@ std::vector<std::uint8_t> AsioModbusTcpServer::handleRequest(
     if (pdu.empty()) return {};
 
     auto const function = pdu[0];
+    if (header.unitId != m_cfg.slaveId) {
+        return nmbs::buildExceptionResponse(
+            header.transactionId, header.unitId, function, 0x0B);
+    }
     if (function == 0x03 || function == 0x04) {
         if (pdu.size() != 5) {
             return nmbs::buildExceptionResponse(header.transactionId, header.unitId, function, 0x03);

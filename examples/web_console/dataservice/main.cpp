@@ -9,14 +9,18 @@
 //   - OPC UA server      (open62541, opc.tcp://:4840, ns=2;s=Sim_<addr>)
 // See docs/DATA_SERVICE.md for the data dictionary.
 #include <array>
+#include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <csignal>
 #include <cstdint>
 #include <iostream>
 #include <mutex>
+#include <memory>
 #include <span>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -36,6 +40,16 @@ namespace {
 std::atomic<bool> g_running{true};
 void onSignal(int) { g_running = false; }
 
+bool parsePort(std::string_view text, std::uint16_t& port) {
+    unsigned value = 0;
+    auto const end = text.data() + text.size();
+    auto const result = std::from_chars(text.data(), end, value);
+    if (result.ec != std::errc{} || result.ptr != end || value < 1 || value > 65535)
+        return false;
+    port = static_cast<std::uint16_t>(value);
+    return true;
+}
+
 double nowSeconds(std::chrono::steady_clock::time_point start) {
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
 }
@@ -52,7 +66,9 @@ bool wouldBlock(gateway_error_code const& error) {
 bool readExact(gateway_asio::ip::tcp::socket& socket,
                std::span<std::uint8_t> destination) {
     std::size_t used = 0;
-    while (used < destination.size() && g_running.load()) {
+    auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while (used < destination.size() && g_running.load()
+           && std::chrono::steady_clock::now() < deadline) {
         gateway_error_code error;
         auto const count = socket.read_some(
             gateway_asio::buffer(
@@ -72,7 +88,9 @@ bool readExact(gateway_asio::ip::tcp::socket& socket,
 bool writeExact(gateway_asio::ip::tcp::socket& socket,
                 std::span<std::uint8_t const> source) {
     std::size_t used = 0;
-    while (used < source.size() && g_running.load()) {
+    auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (used < source.size() && g_running.load()
+           && std::chrono::steady_clock::now() < deadline) {
         gateway_error_code error;
         auto const count = socket.write_some(
             gateway_asio::buffer(
@@ -136,16 +154,30 @@ void runModbusFace(ModbusFace& face, unsigned short port) {
     gateway_asio::ip::tcp::acceptor acceptor(
         io, gateway_asio::ip::tcp::endpoint(gateway_asio::ip::address_v4::any(), port));
     acceptor.non_blocking(true);
+    struct Client {
+        std::shared_ptr<std::atomic_bool> done;
+        std::jthread worker;
+    };
+    std::vector<Client> clients;
+    constexpr std::size_t maxClients = 32;
     while (g_running.load()) {
+        std::erase_if(clients, [](auto const& client) { return client.done->load(); });
         gateway_asio::ip::tcp::socket socket(io);
         gateway_error_code ec;
         acceptor.accept(socket, ec);
-        if (ec == gateway_asio::error::would_block) {
+        if (wouldBlock(ec)) {
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
             continue;
         }
         if (ec) continue;
+        if (clients.size() >= maxClients) {
+            socket.close(ec);
+            continue;
+        }
         socket.non_blocking(true);
+        auto done = std::make_shared<std::atomic_bool>(false);
+        clients.push_back({done, std::jthread([&face, done, socket = std::move(socket)]() mutable {
+        try {
         while (g_running.load()) {
             std::array<std::uint8_t, 7> hdr{};
             if (!readExact(socket, hdr)) break;
@@ -164,6 +196,11 @@ void runModbusFace(ModbusFace& face, unsigned short port) {
             if (resp.empty()) break;
             if (!writeExact(socket, resp)) break;
         }
+        } catch (std::exception const& error) {
+            std::cerr << "Modbus simulator session: " << error.what() << '\n';
+        }
+        done->store(true);
+        })});
     }
 }
 
@@ -236,9 +273,15 @@ void runOpcFace(OpcFace& f, std::uint16_t port) {
 } // namespace
 
 int main(int argc, char** argv) {
-    unsigned short const modbusPort = argc > 1 ? static_cast<unsigned short>(std::stoi(argv[1])) : 1502;
+    std::uint16_t modbusPort = 1502;
+    std::uint16_t opcPort = 4840;
+    if ((argc > 1 && !parsePort(argv[1], modbusPort))
+        || (argc > 3 && !parsePort(argv[3], opcPort)) || argc > 4) {
+        std::cerr << "usage: field_console_dataservice [modbus_port] [s7_bind] [opc_port]\n"
+                  << "ports must be integers in 1..65535\n";
+        return EXIT_FAILURE;
+    }
     char const* s7Addr = argc > 2 ? argv[2] : "0.0.0.0";
-    std::uint16_t const opcPort = argc > 3 ? static_cast<std::uint16_t>(std::stoi(argv[3])) : 4840;
     int const s7Db = 1;
 
     std::signal(SIGINT, onSignal);
@@ -259,13 +302,21 @@ int main(int argc, char** argv) {
 
     // Modbus face thread.
     ModbusFace modbus;
-    std::thread modbusThread([&] { runModbusFace(modbus, modbusPort); });
+    std::atomic_bool startError{false};
+    std::thread modbusThread([&] {
+        try { runModbusFace(modbus, modbusPort); }
+        catch (std::exception const& error) {
+            std::cerr << "Modbus simulator listener: " << error.what() << '\n';
+            startError = true;
+            g_running = false;
+        }
+    });
 
     // S7 face (snap7 manages its own thread; DB buffer updated by the ticker).
     std::vector<std::uint8_t> dbBuf(1024, 0);
     S7Object s7 = Srv_Create();
-    Srv_RegisterArea(s7, srvAreaDB, word(s7Db), dbBuf.data(), int(dbBuf.size()));
-    int s7rc = Srv_StartTo(s7, s7Addr);
+    int const areaResult = Srv_RegisterArea(s7, srvAreaDB, word(s7Db), dbBuf.data(), int(dbBuf.size()));
+    int const s7rc = areaResult == 0 ? Srv_StartTo(s7, s7Addr) : areaResult;
 
     // OPC UA face thread.
     OpcFace opc; opc.engine = &engine; opc.idx = opcIdx; opc.start = start;
@@ -289,6 +340,12 @@ int main(int argc, char** argv) {
                         modbus.holding[p.addr + w] = words[std::size_t(w)];
             }
         }
+        if (s7rc == 0 && Srv_LockArea(s7, srvAreaDB, word(s7Db)) == 0) {
+        struct UnlockArea {
+            S7Object server;
+            word db;
+            ~UnlockArea() { Srv_UnlockArea(server, srvAreaDB, db); }
+        } unlock{s7, word(s7Db)};
         for (auto i : s7Idx) {
             auto& p = engine.points()[i];
             auto words = sim::SimEngine::encode(p, sim::SimEngine::eval(p, t));
@@ -300,6 +357,7 @@ int main(int argc, char** argv) {
                 }
             }
         }
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
     }
 
@@ -307,5 +365,5 @@ int main(int argc, char** argv) {
     Srv_Destroy(s7);
     if (modbusThread.joinable()) modbusThread.join();
     if (opcThread.joinable()) opcThread.join();
-    return EXIT_SUCCESS;
+    return startError ? EXIT_FAILURE : EXIT_SUCCESS;
 }

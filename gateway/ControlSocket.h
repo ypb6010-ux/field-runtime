@@ -54,6 +54,8 @@ private:
     std::set<std::shared_ptr<TcpSocket>,
              std::owner_less<std::shared_ptr<TcpSocket>>> m_clients;
     bool m_started = false;
+    std::shared_ptr<int> m_run;
+    std::uint64_t m_rejectedConnections = 0;
 };
 
 } // namespace core::gateway

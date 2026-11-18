@@ -31,7 +31,7 @@ PollRange::PollRange(std::string                 moduleId,
     m_priority    = priority;
 }
 
-PollRange::~PollRange() = default;
+PollRange::~PollRange() { m_lifetime.reset(); }
 
 void PollRange::bind(std::shared_ptr<dp::Datapoint> datapoint,
                      std::shared_ptr<codec::Codec>  codec,
@@ -160,10 +160,12 @@ void PollRange::driveTick() {
         m_runGeneration.load(std::memory_order_acquire);
 
     auto const submission = m_transport->scheduler().submitAsync(tag,
-        [this, runGeneration](sched::AsyncDone done) {
+        [this, life = std::weak_ptr<int>(m_lifetime), runGeneration](sched::AsyncDone done) {
+            if (life.expired()) { done(false); return; }
             m_transport->readAsync(m_req,
-                [this, runGeneration, done = std::move(done)](
+                [this, life, runGeneration, done = std::move(done)](
                     transport::ReadResult r) mutable {
+                    if (life.expired()) { done(false); return; }
                     bool const successful =
                         r.ok && int(r.values.size()) >= m_req.count;
                     if (!m_paused.load(std::memory_order_acquire)

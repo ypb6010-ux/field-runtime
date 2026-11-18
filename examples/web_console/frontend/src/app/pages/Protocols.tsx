@@ -1,3 +1,4 @@
+import { useMutationGate } from "../useMutationGate";
 import { useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 import { AlertCircle, DownloadCloud, Loader2, Plus, RefreshCw } from "lucide-react";
@@ -35,6 +36,7 @@ export function Protocols({
   canWrite: boolean;
   onDraftIncrement: () => void;
 }) {
+  const mutation = useMutationGate();
   const [rows, setRows] = useState<Transport[]>([]);
   const [filters, setFilters] = useState<Filters>(EMPTY_FILTERS);
   const [loading, setLoading] = useState(true);
@@ -134,6 +136,7 @@ export function Protocols({
   }
 
   async function saveToggle(t: Transport, enabled: boolean) {
+    if (!canWrite || !mutation.start()) return;
     try {
       await updateTransport(t.id, {
         id: t.id,
@@ -149,11 +152,13 @@ export function Protocols({
     } catch (e) {
       toast.error(e instanceof Error ? e.message : "保存失败");
     }
+    finally { mutation.finish(); }
   }
 
   async function confirmAction() {
     const t = confirm.target;
     if (!t) return;
+    if (!canWrite || !mutation.start()) return;
     try {
       if (confirm.kind === "delete") {
         await deleteTransport(t.id);
@@ -174,6 +179,7 @@ export function Protocols({
     } catch (e) {
       toast.error(e instanceof Error ? e.message : "操作失败");
     }
+    finally { mutation.finish(); }
   }
 
   async function handleSave(
@@ -316,6 +322,7 @@ export function Protocols({
         }
         confirmText={confirm.kind === "delete" ? "确认删除" : "确认停用"}
         onConfirm={confirmAction}
+        busy={mutation.busy}
       />
     </>
   );

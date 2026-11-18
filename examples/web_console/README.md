@@ -7,6 +7,7 @@
 >
 > 设计文档：[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)（整体架构）·
 > [`docs/DATA_SERVICE.md`](docs/DATA_SERVICE.md)（数据仿真字典）·
+> [`docs/DATABASE.md`](docs/DATABASE.md)（事务、连接及更换数据库的边界）·
 > [`docs/API.md`](docs/API.md) / [`docs/openapi.yaml`](docs/openapi.yaml)（API 参考）。
 
 ---
@@ -171,8 +172,9 @@ cd frontend && npm run dev
 | 配置 | `/config/status` `/config/validate` `/config/apply` `/config/versions` `/config/versions/{v}/rollback` | 草稿状态 / 校验 / 发布 / 版本 / 回滚 |
 | 管理 | `/users` `/roles` `/audit` `/system/settings` `/system/maintenance/*` | 用户 / 角色 / 审计 / 设置 / 维护 |
 
-**WebSocket** `/ws/stream`：客户端发 `{op:"subscribe",topics:["dp/*","transport/*"]}` / `{op:"ping"}`；
-服务端每秒推 `{type:"snapshot",datapoints:[{id,value,quality,ts}],transports:[{id,kind,state}]}`，慢客户端 latest-wins。
+**WebSocket**：先用 `POST /api/v1/auth/ws-ticket` 换票，再连接 `/ws/stream?ticket=<ticket>`。
+客户端订阅点位/传输，并用 `ack_snapshot` 确认收到的 `sequence`。未确认时只保留一帧，
+不积压旧快照，超过 10 秒断开；点位的 `revision` 与 HTTP 最新值共用。
 
 ---
 
@@ -234,8 +236,7 @@ cd frontend && npm run dev
   Settings 实际控制。
 - session token 保存在服务端内存中，服务重启后失效；多实例部署需将会话和登录限流状态
   外置。生产部署还应由反向代理提供 HTTPS。
-- WebSocket 浏览器握手当前通过查询参数携带短期 session token；部署时应避免记录完整查询串，
-  或在反向代理层脱敏。
+- WebSocket 浏览器握手只携带短时一次性 ticket，不包含会话 bearer；反向代理仍应脱敏查询串。
 - Swagger UI 的静态资源从 unpkg 加载；离线部署应将对应资源随应用一起交付。
 
 ---

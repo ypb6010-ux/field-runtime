@@ -8,9 +8,12 @@
 
 #ifdef CORE_HAS_LUA
 
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
-#include <iterator>
 #include <mutex>
 
 // sol2 pulls in the Lua C headers; keep it strictly out of the public header.
@@ -20,6 +23,66 @@
 namespace core::codec {
 
 namespace {
+
+constexpr std::size_t kMaxScriptBytes = 256 * 1024;
+constexpr std::size_t kMaxLuaBytes = 8 * 1024 * 1024;
+constexpr std::size_t kMaxWords = 4096;
+constexpr int kHookInterval = 1000;
+
+struct LuaBudget {
+    std::size_t allocated = 0;
+    bool limited = false;
+    int checkpoints = 0;
+    std::chrono::steady_clock::time_point deadline;
+
+    static void* allocate(void* data, void* ptr, std::size_t oldSize,
+                          std::size_t newSize) noexcept {
+        auto& budget = *static_cast<LuaBudget*>(data);
+        if (!ptr) oldSize = 0; // Lua passes a type tag for new objects.
+        if (!newSize) {
+            std::free(ptr);
+            budget.allocated -= oldSize;
+            return nullptr;
+        }
+        if (budget.limited && newSize > oldSize
+            && (budget.allocated >= kMaxLuaBytes
+                || newSize - oldSize > kMaxLuaBytes - budget.allocated)) {
+            return nullptr;
+        }
+        auto* resized = std::realloc(ptr, newSize);
+        if (resized) budget.allocated = budget.allocated - oldSize + newSize;
+        return resized;
+    }
+
+    static void check(lua_State* state, lua_Debug*) {
+        void* data = nullptr;
+        lua_getallocf(state, &data);
+        auto& budget = *static_cast<LuaBudget*>(data);
+        if (--budget.checkpoints <= 0
+            || std::chrono::steady_clock::now() >= budget.deadline) {
+            luaL_error(state, "Lua codec execution budget exceeded");
+        }
+    }
+};
+
+class LuaExecution {
+public:
+    LuaExecution(lua_State* state, LuaBudget& budget)
+        : m_state(state), m_budget(budget) {
+        m_budget.checkpoints = 200;
+        m_budget.deadline = std::chrono::steady_clock::now()
+                          + std::chrono::milliseconds(25);
+        m_budget.limited = true;
+        lua_sethook(m_state, LuaBudget::check, LUA_MASKCOUNT, kHookInterval);
+    }
+    ~LuaExecution() {
+        lua_sethook(m_state, nullptr, 0, 0);
+        m_budget.limited = false;
+    }
+private:
+    lua_State* m_state;
+    LuaBudget& m_budget;
+};
 
 // dp::Value -> Lua object, preserving the natural Lua type so scripts get an
 // integer / number / boolean / string rather than always a string.
@@ -60,7 +123,8 @@ class LuaCodec::Impl {
 public:
     std::string              id;
     std::string              arg;   // opaque selector → ctx.arg
-    sol::state               lua;
+    LuaBudget                budget;
+    sol::state               lua{sol::default_at_panic, LuaBudget::allocate, &budget};
     sol::protected_function  decodeFn;
     sol::protected_function  encodeFn;
     std::mutex               mtx;   // serializes sol::state across datapoints
@@ -101,7 +165,13 @@ std::shared_ptr<LuaCodec> LuaCodec::fromFile(std::string const& id,
     }
     if (!script)
         return fail("lua script cannot be opened: " + scriptPath);
-    std::string source((std::istreambuf_iterator<char>(script)), std::istreambuf_iterator<char>());
+    std::string source;
+    std::array<char, 4096> chunk;
+    while (script.read(chunk.data(), chunk.size()) || script.gcount()) {
+        source.append(chunk.data(), static_cast<std::size_t>(script.gcount()));
+        if (source.size() > kMaxScriptBytes)
+            return fail("lua script exceeds size limit: " + scriptPath);
+    }
     if (script.bad())
         return fail("lua script cannot be read: " + scriptPath);
 
@@ -122,11 +192,16 @@ std::shared_ptr<LuaCodec> LuaCodec::fromFile(std::string const& id,
     // sol::lib::base 自带 dofile/loadfile/load/loadstring —— 即便不开 io/os/package,
     // 这些也能读取并执行任意 Lua 文件 / 动态加载代码,会突破"无文件/外部访问"的沙箱承诺。
     // codec 只做纯数据变换,显式移除它们,让沙箱与文档一致。
-    for (char const* g : {"dofile", "loadfile", "load", "loadstring"})
+    // Script-level protected calls could swallow hook errors. Metatable
+    // mutation can register finalizers that run outside a protected call.
+    for (char const* g : {"dofile", "loadfile", "load", "loadstring",
+                           "pcall", "xpcall", "getmetatable", "setmetatable"})
         impl->lua[g] = sol::nil;
 
-    sol::protected_function_result res =
-        impl->lua.safe_script(source, sol::script_pass_on_error, "@" + scriptPath);
+    auto res = [&] {
+        LuaExecution execution(impl->lua.lua_state(), impl->budget);
+        return impl->lua.safe_script(source, sol::script_pass_on_error, "@" + scriptPath);
+    }();
     if (!res.valid()) {
         sol::error e = res;
         return fail("lua load error in " + scriptPath + ": " + e.what());
@@ -137,8 +212,8 @@ std::shared_ptr<LuaCodec> LuaCodec::fromFile(std::string const& id,
     sol::protected_function dec, enc;
     if (ret.get_type() == sol::type::table) {
         sol::table t = ret;
-        dec = t["decode"];
-        enc = t["encode"];
+        dec = t.raw_get<sol::protected_function>("decode");
+        enc = t.raw_get<sol::protected_function>("encode");
     }
     if (!dec.valid()) dec = impl->lua["decode"];
     if (!enc.valid()) enc = impl->lua["encode"];
@@ -151,23 +226,32 @@ std::shared_ptr<LuaCodec> LuaCodec::fromFile(std::string const& id,
 }
 
 dp::Value LuaCodec::decode(core::RegisterWords const& raw, dp::PortRef const& ref) {
+    if (raw.size() > kMaxWords) return {};
     std::lock_guard lk(m_impl->mtx);
     sol::table luaRaw = m_impl->lua.create_table(int(raw.size()), 0);
     for (int i = 0; i < raw.size(); ++i)
         luaRaw[i + 1] = static_cast<int64_t>(raw.at(i));
 
-    sol::protected_function_result r =
-        m_impl->decodeFn(luaRaw, m_impl->makeCtx(int(raw.size()), ref));
+    auto ctx = m_impl->makeCtx(int(raw.size()), ref);
+    auto r = [&] {
+        LuaExecution execution(m_impl->lua.lua_state(), m_impl->budget);
+        return m_impl->decodeFn(luaRaw, ctx);
+    }();
     if (!r.valid()) return {};
     sol::object o = r;
     return fromLua(o);
 }
 
 core::RegisterWords LuaCodec::encode(dp::Value const& value, dp::PortRef const& ref) {
+    if (auto const* s = std::get_if<std::string>(&value); s && s->size() > kMaxScriptBytes)
+        return {};
     std::lock_guard lk(m_impl->mtx);
     sol::object luaVal = toLua(m_impl->lua, value);
-    sol::protected_function_result r =
-        m_impl->encodeFn(luaVal, m_impl->makeCtx(0, ref));
+    auto ctx = m_impl->makeCtx(0, ref);
+    auto r = [&] {
+        LuaExecution execution(m_impl->lua.lua_state(), m_impl->budget);
+        return m_impl->encodeFn(luaVal, ctx);
+    }();
     if (!r.valid()) return {};
     sol::object o = r;
     if (o.get_type() != sol::type::table) return {};
@@ -175,12 +259,14 @@ core::RegisterWords LuaCodec::encode(dp::Value const& value, dp::PortRef const& 
     sol::table t = o;
     core::RegisterWords out;
     for (std::size_t i = 1;; ++i) {
-        sol::object e = t[i];
+        sol::object e = t.raw_get<sol::object>(i);
         // Stop at the first hole / non-numeric entry; go through double so a
         // float value can't throw the way as<integer>() would under safeties.
         if (e.get_type() != sol::type::number) break;
-        out.push_back(static_cast<std::uint16_t>(
-            static_cast<std::uint32_t>(e.as<double>()) & 0xFFFFu));
+        auto const word = e.as<double>();
+        if (i > kMaxWords || !std::isfinite(word)) return {};
+        auto const reduced = std::fmod(std::trunc(word), 65536.0);
+        out.push_back(static_cast<std::uint16_t>(reduced < 0 ? reduced + 65536 : reduced));
     }
     return out;
 }

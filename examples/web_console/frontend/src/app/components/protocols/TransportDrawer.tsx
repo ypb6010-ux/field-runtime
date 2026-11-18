@@ -202,7 +202,9 @@ export function TransportDrawer({
         kind,
         enabled,
         params_json: params,
-        scheduler_json: mode === "edit" ? initial?.scheduler ?? {} : {},
+        scheduler_json: kind === "modbus_tcp_client"
+          ? { ...(mode === "edit" ? initial?.scheduler ?? {} : {}), max_inflight: 1 }
+          : mode === "edit" ? initial?.scheduler ?? {} : {},
       });
       onOpenChange(false);
     } catch (error) {

@@ -195,14 +195,11 @@ void registerDataControllers(RuntimeHost& rt) {
                     "FROM datapoints WHERE enabled=1 ORDER BY id");
                 cb(ok(resultToArray(rows)));
             } catch (DrogonDbException const& error) {
-                cb(fail(
-                    4000,
-                    error.base().what(),
-                    k500InternalServerError));
+                cb(internalError(error.base().what()));
             }
         }, {Get});
 
-    // GET /api/v1/data/history?id=&from=&to=&page=&size=
+    // GET /api/v1/data/history?id=&from=&to=&page=&size=&include_total=
     app().registerHandler("/api/v1/data/history",
         [](HttpRequestPtr const& req, std::function<void(HttpResponsePtr const&)>&& cb) {
             std::string const id = req->getParameter("id");
@@ -218,17 +215,21 @@ void registerDataControllers(RuntimeHost& rt) {
             auto const size = std::clamp<std::int64_t>(
                 paramI64(req, "size", 200), 1, 5000);
             auto const offset = page * size;
+            auto const totalOption = req->getParameter("include_total");
+            if (!totalOption.empty() && totalOption != "true" && totalOption != "false") {
+                cb(fail(1001, "include_total must be true or false"));
+                return;
+            }
             try {
                 auto db = app().getDbClient();
-                auto cnt = db->execSqlSync(
-                    "SELECT COUNT(*) AS n FROM samples WHERE dp_id=$1 AND ts BETWEEN $2 AND $3",
-                    id, from, to);
                 auto r = db->execSqlSync(
                     "SELECT ts,value_num,value_text,quality FROM samples "
-                    "WHERE dp_id=$1 AND ts BETWEEN $2 AND $3 ORDER BY ts DESC LIMIT $4 OFFSET $5",
-                    id, from, to, size, offset);
+                    "WHERE dp_id=$1 AND ts BETWEEN $2 AND $3 "
+                    "ORDER BY ts DESC,id DESC LIMIT $4 OFFSET $5",
+                    id, from, to, size + 1, offset);
                 Json::Value rows(Json::arrayValue);
                 for (auto const& row : r) {
+                    if (rows.size() == static_cast<Json::ArrayIndex>(size)) break;
                     Json::Value o;
                     o["ts"] = Json::Int64(row["ts"].as<std::int64_t>());
                     o["value_num"] = row["value_num"].isNull() ? Json::Value(Json::nullValue)
@@ -238,13 +239,21 @@ void registerDataControllers(RuntimeHost& rt) {
                     rows.append(o);
                 }
                 Json::Value data;
-                data["total"] = Json::Int64(cnt[0]["n"].as<std::int64_t>());
+                data["hasMore"] = r.size() > static_cast<std::size_t>(size);
+                // Keep the exact-count contract for existing API consumers.
+                // History UI opts out and only pays for the one extra row.
+                if (totalOption != "false") {
+                    auto cnt = db->execSqlSync(
+                        "SELECT COUNT(*) AS n FROM samples WHERE dp_id=$1 AND ts BETWEEN $2 AND $3",
+                        id, from, to);
+                    data["total"] = Json::Int64(cnt[0]["n"].as<std::int64_t>());
+                }
                 data["page"] = Json::Int64(page);
                 data["size"] = Json::Int64(size);
                 data["rows"] = rows;
                 cb(ok(data));
             } catch (DrogonDbException const& e) {
-                cb(fail(4000, e.base().what(), k500InternalServerError));
+                cb(internalError(e.base().what()));
             }
         }, {Get});
 

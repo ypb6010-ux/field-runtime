@@ -186,6 +186,12 @@ std::optional<ControlConfig> parseControlConfig(std::string const& path,
                 error = "control.listen_port must be an integer";
                 return std::nullopt;
             }
+        } else if (key == "max_connections") {
+            if (!parseInteger(rawValue, cfg.maxConnections)
+                || cfg.maxConnections < 1 || cfg.maxConnections > 1024) {
+                error = "control.max_connections must be an integer in 1..1024";
+                return std::nullopt;
+            }
         } else if (key == "auth_token") {
             if (!parseQuoted(rawValue, cfg.authToken)) {
                 error = "control.auth_token must be a string";
@@ -382,6 +388,13 @@ bool GatewayAssembly::load(std::string const& tomlPath) {
         return false;
     }
     for (auto const& transportConfig : loaded->transports) {
+        if (transportConfig.kind == transport::TransportKind::ModbusTcpClient
+            && transportConfig.scheduler.maxInflight != 1) {
+            auto const message = "Modbus TCP requires scheduler.max_inflight = 1";
+            std::cerr << transportConfig.id << ": " << message << '\n';
+            m_logger.logf(log::LogLevel::Error, "config", transportConfig.id, message);
+            return false;
+        }
         bool supported = false;
         switch (transportConfig.kind) {
             case transport::TransportKind::ModbusTcpClient:
@@ -465,7 +478,7 @@ bool GatewayAssembly::load(std::string const& tomlPath) {
                 auto topic = m_mqttConfig->topicPrefix + "/device/"
                            + deviceId + "/" + targetId;
                 auto body = std::string(payload.begin(), payload.end());
-                auto lifetime = m_callbackLifetime;
+                auto lifetime = m_callbackLifetime.load();
                 gateway_asio::post(*m_io,
                     [this, lifetime, topic = std::move(topic),
                      body = std::move(body)] {
@@ -523,31 +536,62 @@ bool GatewayAssembly::load(std::string const& tomlPath) {
                 if (topic.rfind(prefix, 0) != 0) return;
                 auto const suffix = topic.substr(prefix.size());
                 auto const slash = suffix.find('/');
-                if (slash == std::string::npos
-                    || suffix.find('/', slash + 1) != std::string::npos) return;
+                if (slash == std::string::npos) return;
+                auto const next = suffix.find('/', slash + 1);
+                if (next == std::string::npos || suffix.find('/', next + 1) != std::string::npos)
+                    return;
                 auto actorId = suffix.substr(0, slash);
-                auto targetId = suffix.substr(slash + 1);
-                if (actorId.empty() || targetId.empty()) return;
+                auto targetId = suffix.substr(slash + 1, next - slash - 1);
+                auto const requestId = std::string_view(suffix).substr(next + 1);
+                if (actorId.empty() || targetId.empty() || suffix.size() > 512
+                    || requestId.empty() || requestId.size() > 64
+                    || requestId.find_first_not_of(
+                        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
+                        != std::string_view::npos) return;
+                auto ackTopic = m_mqttConfig->topicPrefix + "/control_ack/" + suffix;
+                using Clock = std::chrono::steady_clock;
+                auto const now = Clock::now();
+                if (auto existing = m_mqttCommands.find(suffix); existing != m_mqttCommands.end()) {
+                    if (!existing->second.response || now < existing->second.expires) {
+                        if (existing->second.response)
+                            m_mqtt->publish(ackTopic, *existing->second.response, 1);
+                        return;
+                    }
+                    m_mqttCommands.erase(existing);
+                }
+                if (m_mqttCommands.size() >= 4096)
+                    std::erase_if(m_mqttCommands, [now](auto const& item) {
+                        return item.second.response && now >= item.second.expires;
+                    });
+                if (m_mqttCommands.size() >= 4096) {
+                    m_mqtt->publish(ackTopic, "error:command deduplication capacity reached", 1);
+                    return;
+                }
+                m_mqttCommands.try_emplace(suffix);
                 control::ActorContext actor;
                 actor.id = actorId;
                 actor.clientId = actorId;
                 actor.channel = "mqtt";
-                auto ackTopic = m_mqttConfig->topicPrefix + "/control_ack/"
-                              + actorId + "/" + targetId;
+                auto complete = [this, suffix, ackTopic](std::string response) {
+                    auto it = m_mqttCommands.find(suffix);
+                    if (it == m_mqttCommands.end() || it->second.response) return;
+                    it->second.expires = Clock::now() + std::chrono::minutes(10);
+                    it->second.response = std::move(response);
+                    if (m_mqtt) m_mqtt->publish(ackTopic, *it->second.response, 1);
+                };
                 if (!writeControlAsync(
                         std::move(actor), targetId, std::move(payload),
-                        [this, lifetime = m_callbackLifetime, ackTopic](
+                        [io = m_io, lifetime = m_callbackLifetime.load(), complete](
                             bool ok, std::string error) mutable {
-                            gateway_asio::post(*m_io,
-                                [this, lifetime, ackTopic = std::move(ackTopic), ok,
+                            gateway_asio::post(*io,
+                                [lifetime, complete = std::move(complete), ok,
                                  error = std::move(error)] {
                                     if (!lifetime->load(
                                             std::memory_order_acquire)) return;
-                                    if (m_mqtt) m_mqtt->publish(
-                                        ackTopic, ok ? "ok" : "error:" + error, 1);
+                                    complete(ok ? "ok" : "error:" + error);
                                 });
                         })) {
-                    m_mqtt->publish(ackTopic, "error:unknown control target", 1);
+                    complete("error:unknown control target");
                 }
             });
     }
@@ -585,8 +629,9 @@ bool GatewayAssembly::load(std::string const& tomlPath) {
 
 void GatewayAssembly::start() {
     if (m_started) return;
-    m_callbackLifetime->store(true, std::memory_order_release);
+    m_callbackLifetime.store(std::make_shared<std::atomic_bool>(true));
     m_started = true;
+    startTelemetry();
     installEventWiring();
     m_drivers.start();
 
@@ -666,7 +711,15 @@ void GatewayAssembly::start() {
 void GatewayAssembly::stop() {
     if (!m_started) return;
     m_started = false;
-    m_callbackLifetime->store(false, std::memory_order_release);
+    m_callbackLifetime.load()->store(false, std::memory_order_release);
+    auto const expires = std::chrono::steady_clock::now() + std::chrono::minutes(10);
+    for (auto& [key, result] : m_mqttCommands) {
+        (void)key;
+        if (!result.response) {
+            result.response = "error:control outcome unknown after runtime stopped";
+            result.expires = expires;
+        }
+    }
     m_drivers.stop();
 
     for (auto& timer : m_pollTimers) {
@@ -692,9 +745,8 @@ void GatewayAssembly::stop() {
     m_pollRangeCompletedSub.reset();
     m_mqttDpChangedSub.reset();
     if (m_mqtt) m_mqtt->stop();
-    if (m_persistence) m_persistence->close();
+    stopTelemetry();
     m_bus.publish(bus::CoreStopping{});
-    m_logger.flush();
 }
 
 void GatewayAssembly::setServerForwardEnabled(std::string const& serverTransportId,
@@ -760,6 +812,8 @@ bool GatewayAssembly::hasServerTransport(std::string const& transportId) const {
 bool GatewayAssembly::reconnectTransport(std::string const& transportId) {
     auto it = m_transports.find(transportId);
     if (it == m_transports.end()) return false;
+    if (!dynamic_cast<AsioModbusTcpClient*>(it->second.get())
+        && !dynamic_cast<AsioModbusRtuClient*>(it->second.get())) return false;
     // Async, non-blocking, scheduler-preserving (see Transport::requestReconnect).
     // Avoid disconnect()+connect() here: disconnect() stops the async scheduler
     // and connect() would block the single io thread on an unreachable PLC.
@@ -775,6 +829,10 @@ bool GatewayAssembly::writeTransportAsync(
     auto it = m_transports.find(transportId);
     if (it == m_transports.end()) return false;
     auto* transport = it->second.get();
+    if (transport->state() != transport::ConnectionState::Connected) {
+        if (done) done({false, "transport is not connected"});
+        return true;
+    }
 
     sched::RequestTag tag;
     tag.moduleId = "control.write." + transportId;
@@ -783,20 +841,28 @@ bool GatewayAssembly::writeTransportAsync(
 
     auto doneShared = std::make_shared<std::function<void(transport::WriteResult)>>(
         std::move(done));
+    auto complete = [doneShared](transport::WriteResult result) {
+        auto callback = std::exchange(*doneShared, {});
+        if (callback) callback(std::move(result));
+    };
+    tag.onFinished = [complete](sched::ResultKind kind) {
+        if (kind == sched::ResultKind::Cancelled)
+            complete({false, "write cancelled before dispatch"});
+    };
     auto submit = transport->scheduler().submitAsync(
         std::move(tag),
-        [transport, batch = std::move(batch), doneShared](
+        [transport, batch = std::move(batch), complete](
             sched::AsyncDone schedulerDone) mutable {
             transport->writeAsync(batch,
                 [schedulerDone = std::move(schedulerDone),
-                 doneShared](transport::WriteResult result) mutable {
+                 complete](transport::WriteResult result) mutable {
                     bool const ok = result.ok;
-                    if (*doneShared) (*doneShared)(std::move(result));
+                    complete(std::move(result));
                     schedulerDone(ok);
                 });
         });
     if (submit.kind != sched::ResultKind::Ok) {
-        if (*doneShared) (*doneShared)(transport::WriteResult{false, submit.errorMessage});
+        complete({false, submit.errorMessage});
     }
     return true;
 }
@@ -1357,36 +1423,122 @@ void GatewayAssembly::publishMqttDatapoint(std::string const& id,
                                            dp::Value const& value,
                                            dp::DpState state,
                                            dp::Timestamp timestamp) {
-    if (m_persistence && m_persistence->enabled()) {
-        std::string error;
-        auto rowId = m_persistence->insertTelemetry(id, value, state, timestamp, error);
-        if (!rowId) {
-            if (!error.empty()) {
-                m_logger.logf(log::LogLevel::Error, "persistence", id, error);
-            }
+    constexpr std::size_t maxPending = 4096;
+    constexpr std::size_t maxStringBytes = 64 * 1024;
+    {
+        std::lock_guard lock(m_telemetryMtx);
+        if (!m_telemetryAccepting) return;
+        auto const* string = std::get_if<std::string>(&value);
+        if (m_telemetryQueue.size() >= maxPending || (string && string->size() > maxStringBytes)) {
+            ++m_droppedTelemetry;
             return;
         }
-        if (m_mqtt && m_mqtt->connected() && m_mqttConfig) {
-            TelemetryRow row;
-            row.rowId = *rowId;
-            row.dpId = id;
-            row.valueJson = json::value(value);
-            row.quality = json::dpState(state);
-            row.ts = json::timestampMs(timestamp);
-            publishMqttRow(row);
-        }
-        return;
+        m_telemetryQueue.push_back({id, value, state, timestamp});
     }
+    m_telemetryReady.notify_one();
+}
 
-    if (!m_mqtt || !m_mqttConfig) return;
-    auto topic = m_mqttConfig->topicPrefix + "/" + id;
-    std::string payload = "{\"value\":";
-    payload += json::value(value);
-    payload += ",\"quality\":";
-    json::appendString(payload, json::dpState(state));
-    payload += ",\"ts\":" + std::to_string(json::timestampMs(timestamp));
-    payload += "}";
-    m_mqtt->publish(std::move(topic), std::move(payload), m_mqttConfig->qos);
+void GatewayAssembly::startTelemetry() {
+    if (!m_mqtt) return;
+    {
+        std::lock_guard lock(m_telemetryMtx);
+        m_telemetryAccepting = true;
+    }
+    if (m_persistence) {
+        m_telemetryWriter = std::thread([this] { runTelemetryWriter(); });
+    }
+}
+
+void GatewayAssembly::stopTelemetry() {
+    {
+        std::lock_guard lock(m_telemetryMtx);
+        m_telemetryAccepting = false;
+        m_backfillRequested = false;
+    }
+    m_telemetryReady.notify_all();
+    if (m_telemetryWriter.joinable()) m_telemetryWriter.join();
+    // Lock-order constraint: logf here must only enqueue, never call sinks or
+    // wait for delivery. If that contract changes, snapshot/exchange the count
+    // and clear the queues under the lock, then report it after unlocking.
+    std::lock_guard lock(m_telemetryMtx);
+    if (m_droppedTelemetry) {
+        m_logger.logf(log::LogLevel::Warn, "telemetry", "queue",
+                      "samples discarded: " + std::to_string(m_droppedTelemetry));
+        m_droppedTelemetry = 0;
+    }
+    m_telemetryQueue.clear();
+    m_ackQueue.clear();
+    m_processedAcks.clear();
+    m_pendingRows.reset();
+    m_inflightRows.clear();
+}
+
+void GatewayAssembly::runTelemetryWriter() {
+    constexpr std::size_t batchSize = 128;
+    std::vector<TelemetrySample> batch;
+    batch.reserve(batchSize);
+    auto nextPrune = std::chrono::steady_clock::time_point{};
+    for (;;) {
+        std::vector<std::int64_t> acks;
+        bool query;
+        {
+            std::unique_lock lock(m_telemetryMtx);
+            m_telemetryReady.wait(lock, [this] {
+                return !m_telemetryAccepting || !m_telemetryQueue.empty()
+                    || !m_ackQueue.empty() || m_backfillRequested;
+            });
+            if (!m_telemetryAccepting && m_telemetryQueue.empty() && m_ackQueue.empty()) return;
+            while (!m_telemetryQueue.empty() && batch.size() < batchSize) {
+                batch.push_back(std::move(m_telemetryQueue.front()));
+                m_telemetryQueue.pop_front();
+            }
+            acks.swap(m_ackQueue);
+            query = std::exchange(m_backfillRequested, false);
+        }
+
+        std::string error;
+        if (!batch.empty() && !m_persistence->insertTelemetry(batch, error)) {
+            if (!error.empty()) m_logger.logf(log::LogLevel::Error, "persistence", "insert", error);
+            std::lock_guard lock(m_telemetryMtx);
+            m_droppedTelemetry += batch.size();
+            // Bound failed shutdown drains even if the database stays busy.
+            if (!m_telemetryAccepting) {
+                m_droppedTelemetry += m_telemetryQueue.size();
+                m_telemetryQueue.clear();
+            }
+        }
+        batch.clear();
+        std::unordered_set<std::int64_t> published;
+        for (auto id : acks) {
+            if (!m_persistence->markPublished(id, error)) {
+                if (!error.empty()) m_logger.logf(log::LogLevel::Error, "persistence", "mark", error);
+                break; // a persistent row can be retried by the backfill
+            }
+            published.insert(id);
+        }
+        std::vector<TelemetryRow> rows;
+        if (query) {
+            rows = m_persistence->pendingTelemetry(
+                std::min(256, m_persistence->config().backfillBatch), error);
+            if (!error.empty()) m_logger.logf(log::LogLevel::Error, "persistence", "backfill", error);
+            auto const now = std::chrono::steady_clock::now();
+            if (now >= nextPrune) {
+                nextPrune = now + std::chrono::seconds(1);
+                if (!m_persistence->prune(error) && !error.empty())
+                    m_logger.logf(log::LogLevel::Warn, "persistence", "prune", error);
+            }
+        }
+        if (!acks.empty() || query) {
+            std::lock_guard lock(m_telemetryMtx);
+            m_processedAcks.insert(m_processedAcks.end(), acks.begin(), acks.end());
+            if (query) m_pendingRows = std::move(rows);
+            if (m_pendingRows && !published.empty()) {
+                std::erase_if(*m_pendingRows, [&](auto const& row) {
+                    return published.contains(row.rowId);
+                });
+            }
+        }
+    }
 }
 
 void GatewayAssembly::publishMqttRow(TelemetryRow const& row) {
@@ -1416,12 +1568,15 @@ void GatewayAssembly::publishMqttRow(TelemetryRow const& row) {
         std::move(payload),
         m_mqttConfig->qos,
         [this, rowId](bool ok) {
-            m_inflightRows.erase(rowId);
-            if (!ok || !m_persistence) return;
-            std::string error;
-            if (!m_persistence->markPublished(rowId, error) && !error.empty()) {
-                m_logger.logf(log::LogLevel::Error, "persistence", "mark", error);
+            if (!ok) {
+                m_inflightRows.erase(rowId);
+                return;
             }
+            {
+                std::lock_guard lock(m_telemetryMtx);
+                m_ackQueue.push_back(rowId);
+            }
+            m_telemetryReady.notify_one();
         });
     if (!sent) m_inflightRows.erase(rowId);
 }
@@ -1434,35 +1589,54 @@ void GatewayAssembly::publishMqttSnapshot() {
 }
 
 void GatewayAssembly::backfillPersistenceOnce() {
-    if (!m_persistence || !m_persistence->enabled()
-        || !m_mqtt || !m_mqtt->connected()) {
-        return;
+    std::uint64_t dropped;
+    std::vector<TelemetrySample> samples;
+    std::vector<std::int64_t> acks;
+    std::optional<std::vector<TelemetryRow>> rows;
+    {
+        std::lock_guard lock(m_telemetryMtx);
+        dropped = std::exchange(m_droppedTelemetry, 0);
+        if (m_persistence) {
+            acks.swap(m_processedAcks);
+            if (m_mqtt && m_mqtt->connected()) {
+                rows = std::exchange(m_pendingRows, std::nullopt);
+                m_backfillRequested = true;
+            }
+        } else {
+            samples.reserve(std::min<std::size_t>(m_telemetryQueue.size(), 128));
+            while (!m_telemetryQueue.empty() && samples.size() < 128) {
+                samples.push_back(std::move(m_telemetryQueue.front()));
+                m_telemetryQueue.pop_front();
+            }
+        }
     }
-
-    std::string error;
-    auto rows = m_persistence->pendingTelemetry(
-        m_persistence->config().backfillBatch,
-        error);
-    if (!error.empty()) {
-        m_logger.logf(log::LogLevel::Error, "persistence", "backfill", error);
-        return;
+    m_telemetryReady.notify_one();
+    if (dropped) {
+        m_logger.logf(log::LogLevel::Warn, "telemetry", "queue",
+                      "samples discarded: " + std::to_string(dropped));
     }
-    for (auto const& row : rows) {
-        publishMqttRow(row);
+    for (auto id : acks) m_inflightRows.erase(id);
+    if (rows) {
+        for (auto const& row : *rows) publishMqttRow(row);
     }
-    if (!m_persistence->prune(error) && !error.empty()) {
-        m_logger.logf(log::LogLevel::Warn, "persistence", "prune", error);
+    if (!m_mqtt || !m_mqttConfig) return;
+    for (auto const& sample : samples) {
+        auto topic = m_mqttConfig->topicPrefix + "/" + sample.id;
+        std::string payload = "{\"value\":" + json::value(sample.value) + ",\"quality\":";
+        json::appendString(payload, json::dpState(sample.state));
+        payload += ",\"ts\":" + std::to_string(json::timestampMs(sample.timestamp)) + "}";
+        m_mqtt->publish(std::move(topic), std::move(payload), m_mqttConfig->qos);
     }
 }
 
 void GatewayAssembly::startPersistenceBackfillPump() {
-    if (!m_persistence || !m_persistence->enabled()) return;
+    if (!m_mqtt) return;
     if (!m_backfillTimer) {
         m_backfillTimer = std::make_unique<gateway_asio::steady_timer>(*m_io);
     }
-    m_backfillTimer->expires_after(std::chrono::milliseconds(500));
-    m_backfillTimer->async_wait([this](auto const& ec) {
-        if (ec || !m_started) return;
+    m_backfillTimer->expires_after(std::chrono::milliseconds(m_persistence ? 100 : 20));
+    m_backfillTimer->async_wait([this, run = m_callbackLifetime.load()](auto const& ec) {
+        if (ec || !run->load(std::memory_order_acquire)) return;
         backfillPersistenceOnce();
         startPersistenceBackfillPump();
     });
@@ -1475,8 +1649,8 @@ void GatewayAssembly::startMqttSnapshotPump() {
     }
     m_mqttSnapshotTimer->expires_after(
         std::chrono::milliseconds(m_mqttConfig->publishIntervalMs));
-    m_mqttSnapshotTimer->async_wait([this](auto const& ec) {
-        if (ec || !m_started) return;
+    m_mqttSnapshotTimer->async_wait([this, run = m_callbackLifetime.load()](auto const& ec) {
+        if (ec || !run->load(std::memory_order_acquire)) return;
         publishMqttSnapshot();
         startMqttSnapshotPump();
     });
@@ -1582,12 +1756,12 @@ void GatewayAssembly::scheduleBridgeMirror(int index) {
     tag.priority = sched::Priority::Low;
     auto const submitted = server->scheduler().submitAsync(
         tag,
-        [this, index, server, batch = std::move(batch), state, version](
+        [this, run = m_callbackLifetime.load(), index, server, batch = std::move(batch), state, version](
             sched::AsyncDone done) mutable {
             try {
                 server->writeAsync(
                     batch,
-                    [this, index, state, version,
+                    [this, run, index, state, version,
                      done = std::move(done)](
                         transport::WriteResult result) mutable {
                         bool repeat = false;
@@ -1597,7 +1771,7 @@ void GatewayAssembly::scheduleBridgeMirror(int index) {
                             repeat = state->version > version;
                         }
                         done(result.ok);
-                        if (repeat && m_started
+                        if (repeat && run->load(std::memory_order_acquire)
                             && index < int(m_bridges.size())
                             && m_bridges[size_t(index)].mirrorPolicy
                                 == config::BridgeMirrorPolicy::AfterPoll) {
@@ -1670,8 +1844,8 @@ void GatewayAssembly::schedulePoll(PollTimer& pollTimer) {
     if (!m_started || !pollTimer.poll || !pollTimer.timer) return;
 
     pollTimer.timer->expires_after(std::chrono::milliseconds(pollTimer.poll->periodMs()));
-    pollTimer.timer->async_wait([this, &pollTimer](auto const& ec) {
-        if (ec || !m_started) return;
+    pollTimer.timer->async_wait([this, run = m_callbackLifetime.load(), &pollTimer](auto const& ec) {
+        if (ec || !run->load(std::memory_order_acquire)) return;
         pollTimer.poll->driveTick();
         schedulePoll(pollTimer);
     });
@@ -1694,8 +1868,8 @@ void GatewayAssembly::startMirrorPump() {
         m_mirrorTimer = std::make_unique<gateway_asio::steady_timer>(*m_io);
     }
     m_mirrorTimer->expires_after(std::chrono::milliseconds(period));
-    m_mirrorTimer->async_wait([this, period](auto const& ec) {
-        if (ec || !m_started || !m_mirrorTimer) return;
+    m_mirrorTimer->async_wait([this, run = m_callbackLifetime.load()](auto const& ec) {
+        if (ec || !run->load(std::memory_order_acquire)) return;
         mirrorBridgesPeriodically();
         startMirrorPump();
     });
@@ -1704,8 +1878,8 @@ void GatewayAssembly::startMirrorPump() {
 void GatewayAssembly::scheduleSink(SinkTimer& sinkTimer) {
     if (!m_started || !sinkTimer.sink || !sinkTimer.timer) return;
     sinkTimer.timer->expires_after(std::chrono::milliseconds(sinkTimer.sink->tickPeriodMs()));
-    sinkTimer.timer->async_wait([this, &sinkTimer](auto const& ec) {
-        if (ec || !m_started) return;
+    sinkTimer.timer->async_wait([this, run = m_callbackLifetime.load(), &sinkTimer](auto const& ec) {
+        if (ec || !run->load(std::memory_order_acquire)) return;
         sinkTimer.sink->driveTick();
         scheduleSink(sinkTimer);
     });

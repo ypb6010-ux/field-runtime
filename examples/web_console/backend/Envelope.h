@@ -5,6 +5,7 @@
 #include "Platform.h"
 
 #include <string>
+#include <atomic>
 #include <type_traits>
 #include <variant>
 
@@ -35,6 +36,14 @@ inline drogon::HttpResponsePtr fail(int code, std::string const& message,
     auto resp = drogon::HttpResponse::newHttpJsonResponse(root);
     resp->setStatusCode(http);
     return resp;
+}
+
+inline drogon::HttpResponsePtr internalError(std::string const& detail) {
+    static std::atomic_uint64_t next{0};
+    auto const id = std::to_string(++next);
+    LOG_ERROR << "request error #" << id << ": " << detail;
+    return fail(4000, "Internal server error (ref " + id + ")",
+                drogon::k500InternalServerError);
 }
 
 // A DB row -> JSON object (all columns as strings / null). Good enough for a

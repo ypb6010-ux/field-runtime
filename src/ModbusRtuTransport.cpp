@@ -24,6 +24,7 @@
 
 #include "ModbusReplyAsync.h"
 #include "QtThreadInvoke.h"
+#include "QtConnectionState.h"
 #include "TransportStatusTracker.h"
 
 namespace core::transport {
@@ -104,6 +105,7 @@ public:
             statusTracker.update(
                 effective,
                 effective == ConnectionState::Error ? error : std::string{});
+            state.markReported();
             if (!busPtr) return;
             if (effective == ConnectionState::Connected
                 && prev != ConnectionState::Connected) {
@@ -123,6 +125,7 @@ public:
             auto const message = client->errorString().toStdString();
             setLastError(message);
             statusTracker.update(ConnectionState::Error, message);
+            state.markReported();
             if (busPtr && prev == ConnectionState::Connected) {
                 busPtr->publish(bus::TransportEvent{
                     cfg.id, bus::TransportEventKind::Disconnected, message});
@@ -181,7 +184,7 @@ public:
     QModbusRtuSerialClient*                            client = nullptr;
     QTimer*                                            reconnectTimer = nullptr;
     std::atomic<bool>                                  autoReconnect{false};
-    std::atomic<ConnectionState>                       state{ConnectionState::Disconnected};
+    detail::QtConnectionState                         state;
     mutable std::mutex                                 errorMutex;
     std::string                                        lastError;
 };
@@ -202,56 +205,76 @@ sched::RequestScheduler& ModbusRtuTransport::scheduler() { return *m_impl->sched
 
 std::expected<void, std::string>
 ModbusRtuTransport::connect() {
+    return connect(std::stop_token{});
+}
+
+std::expected<void, std::string>
+ModbusRtuTransport::connect(std::stop_token cancel) {
     if (QThread::currentThread() == m_impl->client->thread()) {
         return std::unexpected(
             std::string("connect() cannot block the Modbus RTU worker thread"));
     }
-    if (state() == ConnectionState::Connected) {
-        armReconnectIfConfigured();
-        return {};
-    }
-    m_impl->setLastError({});
-    m_impl->state.store(ConnectionState::Connecting,
-                        std::memory_order_release);
-    m_impl->statusTracker.update(ConnectionState::Connecting);
-    bool kicked = false;
-    detail::invokeBlocking(m_impl->client, [this, &kicked] {
+    std::unique_lock attempt(m_impl->state.attemptMutex, std::try_to_lock);
+    if (!attempt) return std::unexpected("connection already in progress");
+    if (cancel.stop_requested()) return std::unexpected("connection cancelled");
+    if (state() == ConnectionState::Connected) return {};
+
+    auto const deadline = detail::QtConnectionState::Clock::now()
+                        + std::chrono::milliseconds(m_impl->cfg.connectTimeoutMs);
+    auto const pending = std::make_shared<std::atomic_bool>(true);
+    auto const started = std::make_shared<std::atomic_bool>(false);
+    if (!detail::invokeQueued(m_impl->client, [this, pending, started, cancel, deadline] {
+        if (!pending->load(std::memory_order_acquire) || cancel.stop_requested()
+            || detail::QtConnectionState::Clock::now() >= deadline) return;
+        m_impl->setLastError({});
+        m_impl->state.store(ConnectionState::Connecting, std::memory_order_release);
+        m_impl->statusTracker.update(ConnectionState::Connecting);
+        m_impl->state.markReported();
+        started->store(true, std::memory_order_release);
         m_impl->applyConnectionParams();
-        kicked = m_impl->client->connectDevice();
+        bool const kicked = m_impl->client->connectDevice();
         if (!kicked) {
-            m_impl->setLastError(
-                m_impl->client->errorString().toStdString());
+            auto message = m_impl->client->errorString().toStdString();
+            if (message.empty()) message = "connectDevice() returned false";
+            m_impl->setLastError(message);
+            m_impl->state.store(ConnectionState::Error, std::memory_order_release);
+            m_impl->statusTracker.update(ConnectionState::Error, std::move(message));
+            m_impl->state.markReported();
         }
-    });
-    if (!kicked) {
-        armReconnectIfConfigured();
-        auto const error = m_impl->getLastError();
-        auto const message = error.empty()
-            ? std::string("connectDevice() returned false")
-            : error;
-        m_impl->state.store(ConnectionState::Error,
-                            std::memory_order_release);
+    })) {
+        auto const message = "connection dispatch failed";
+        m_impl->state.store(ConnectionState::Error, std::memory_order_release);
         m_impl->statusTracker.update(ConnectionState::Error, message);
+        m_impl->state.markReported();
         return std::unexpected(message);
     }
-    auto const deadline = std::chrono::steady_clock::now()
-                        + std::chrono::milliseconds(m_impl->cfg.connectTimeoutMs);
-    while (std::chrono::steady_clock::now() < deadline) {
-        auto s = state();
-        if (s == ConnectionState::Connected) { armReconnectIfConfigured(); return {}; }
-        if (s == ConnectionState::Error) {
-            armReconnectIfConfigured();
-            return std::unexpected(m_impl->getLastError());
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+
+    auto const observed = m_impl->state.waitUntil(cancel, deadline, [started](ConnectionState state) {
+        return started->load(std::memory_order_acquire) && detail::connectFinished(state);
+    });
+    pending->store(false, std::memory_order_release);
+    if (cancel.stop_requested()) {
+        detail::invokeQueued(m_impl->client, [this] { disconnect(); });
+        return std::unexpected("connection cancelled");
+    }
+    if (!observed) {
+        // Cancel the underlying attempt on its owning thread before a later
+        // connect/auto-reconnect can start. No waiter or stack data is captured.
+        detail::invokeQueued(m_impl->client, [this] {
+            m_impl->client->disconnectDevice();
+            auto const message = "connection timed out";
+            m_impl->setLastError(message);
+            m_impl->state.store(ConnectionState::Error, std::memory_order_release);
+            m_impl->statusTracker.update(ConnectionState::Error, message);
+            m_impl->state.markReported();
+        });
     }
     armReconnectIfConfigured();
-    auto const error = m_impl->getLastError();
-    auto const message =
-        error.empty() ? std::string("connect timeout") : error;
-    m_impl->state.store(ConnectionState::Error, std::memory_order_release);
-    m_impl->statusTracker.update(ConnectionState::Error, message);
-    return std::unexpected(message);
+    if (observed == ConnectionState::Connected) return {};
+    if (!observed) return std::unexpected("connection timed out");
+    auto message = m_impl->getLastError();
+    if (message.empty()) message = "connectDevice() returned false";
+    return std::unexpected(std::move(message));
 }
 
 void ModbusRtuTransport::disconnect() {
@@ -264,6 +287,7 @@ void ModbusRtuTransport::disconnect() {
     m_impl->state.store(ConnectionState::Disconnected,
                         std::memory_order_release);
     m_impl->statusTracker.update(ConnectionState::Disconnected);
+    m_impl->state.markReported();
 }
 
 void ModbusRtuTransport::armReconnectIfConfigured() {
@@ -273,7 +297,8 @@ void ModbusRtuTransport::armReconnectIfConfigured() {
 
     auto* impl = m_impl.get();
     int const intervalMs = m_impl->cfg.reconnectIntervalMs;
-    detail::invokeBlocking(m_impl->client, [impl, intervalMs] {
+    detail::invokeQueued(m_impl->client, [impl, intervalMs] {
+        if (!impl->autoReconnect.load(std::memory_order_acquire)) return;
         if (impl->reconnectTimer) {
             if (!impl->reconnectTimer->isActive()) {
                 impl->reconnectTimer->start();
@@ -311,7 +336,8 @@ ReadResult ModbusRtuTransport::read(ReadRequest const& req) {
     }
     auto pending = std::make_shared<PendingRead>();
     pending->result.startAddress = req.startAddress;
-    detail::invokeBlocking(m_impl->client, [this, req, pending] {
+    QDeadlineTimer const deadline(m_impl->cfg.requestTimeoutMs * 2LL + 500, Qt::PreciseTimer);
+    if (!detail::invokeBefore(m_impl->client, deadline, [this, req, pending] {
         QModbusDataUnit unit(core::toQModbus(req.table), req.startAddress, req.count);
         auto* reply = m_impl->client->sendReadRequest(unit, m_impl->cfg.slaveId);
         if (!reply) {
@@ -346,9 +372,7 @@ ReadResult ModbusRtuTransport::read(ReadRequest const& req) {
                 reply->deleteLater();
                 pending->done.release();
             });
-    });
-    if (!pending->done.tryAcquire(
-            1, m_impl->cfg.requestTimeoutMs * 2 + 500)) {
+    }) || !pending->done.tryAcquire(1, deadline)) {
         result.ok = false;
         result.errorMessage = "read timeout";
         return result;
@@ -370,7 +394,8 @@ WriteResult ModbusRtuTransport::writeBatch(WriteBatch const& batch) {
     if (batch.values.empty()) { result.ok = true; return result; }
 
     auto pending = std::make_shared<PendingWrite>();
-    detail::invokeBlocking(m_impl->client, [this, batch, pending] {
+    QDeadlineTimer const deadline(m_impl->cfg.requestTimeoutMs * 2LL + 500, Qt::PreciseTimer);
+    if (!detail::invokeBefore(m_impl->client, deadline, [this, batch, pending] {
         int const valueCount = int(batch.values.size());
         QModbusDataUnit unit(core::toQModbus(batch.table), batch.startAddress, quint16(valueCount));
         for (int i = 0; i < valueCount; ++i) unit.setValue(i, batch.values.at(i));
@@ -403,9 +428,7 @@ WriteResult ModbusRtuTransport::writeBatch(WriteBatch const& batch) {
                 reply->deleteLater();
                 pending->done.release();
             });
-    });
-    if (!pending->done.tryAcquire(
-            1, m_impl->cfg.requestTimeoutMs * 2 + 500)) {
+    }) || !pending->done.tryAcquire(1, deadline)) {
         result.ok = false;
         result.errorMessage = "write timeout";
         return result;

@@ -4,6 +4,7 @@
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 
 #include <QTemporaryFile>
+#include <QTcpServer>
 
 #include <chrono>
 #include <string>
@@ -18,6 +19,7 @@
 #include "core/dp/Datapoint.h"
 #include "core/dp/DatapointRegistry.h"
 #include "core/internal/Testing.h"
+#include "core/log/Logger.h"
 #include "core/module/ModuleRegistry.h"
 #include "core/module/SinkWindow.h"
 #include "core/transport/ModbusTcpClientTransport.h"
@@ -317,6 +319,69 @@ source = { port="server.new", table="HR", addr=10 }
     REQUIRE(succeeded.load() == 2);
     REQUIRE(rebuilt.load() == 2);
     REQUIRE(reentrantRejected.load() == 2);
+    core->stop();
+}
+
+TEST_CASE("ICore keeps objects and forwarding state when reload cannot activate",
+          "[core][config][reload][rollback]") {
+    auto const port = nextE2EPort();
+    QTcpServer reserved;
+    REQUIRE(reserved.listen(QHostAddress::LocalHost));
+
+    auto configAt = [](quint16 listenPort) {
+        return QString(R"toml(
+[[transport]]
+id = "server"
+kind = "modbus_tcp_server"
+listen_address = "127.0.0.1"
+listen_port = %1
+[[transport.listen_ranges]]
+table = "HR"
+range = [0, 4]
+[[datapoint]]
+id = "old.dp"
+kind = "Status"
+type = "U16"
+source = { port="server", table="HR", addr=0 }
+)toml").arg(listenPort);
+    };
+
+    QTemporaryFile oldConfig, badCodecConfig, badPortConfig;
+    auto const path = writeToml(configAt(port), oldConfig);
+    auto const badCodec = writeToml(QString(R"toml(
+[meta]
+log_level = "critical"
+[[codec]]
+id = "broken"
+kind = "lua"
+script = "runtime-review-missing.lua"
+)toml") + configAt(port), badCodecConfig);
+    auto const badPort = writeToml(QStringLiteral("[meta]\nlog_level = \"critical\"\n")
+                                  + configAt(reserved.serverPort()), badPortConfig);
+    auto core = ICore::create(false);
+    REQUIRE(core->loadConfig(path.toStdString()));
+    core->logger().setThreshold(log::LogLevel::Warn);
+    core->start();
+    REQUIRE(waitConnected(*core, "server"));
+    core->setServerForwardEnabled("server", false);
+    auto* originalTransport = core->transport("server");
+    auto originalPoint = core->datapoints().find("old.dp");
+    REQUIRE(originalPoint);
+    originalPoint->setValue(std::uint64_t{21});
+    int rebuilds = 0;
+    auto sub = core->bus().subscribe<bus::DatapointModelRebuilt>(
+        [&](bus::DatapointModelRebuilt const&) { ++rebuilds; });
+
+    for (auto const& candidate : {badCodec, badPort}) {
+        REQUIRE_FALSE(core->reloadConfig(candidate.toStdString()).has_value());
+        REQUIRE(waitConnected(*core, "server"));
+        REQUIRE(core->transport("server") == originalTransport);
+        REQUIRE(core->datapoints().find("old.dp") == originalPoint);
+        REQUIRE(originalPoint->snapshot().value == dp::Value{std::uint64_t{21}});
+        REQUIRE_FALSE(core->serverForwardEnabled("server"));
+        REQUIRE(core->logger().threshold() == log::LogLevel::Warn);
+    }
+    REQUIRE(rebuilds == 0);
     core->stop();
 }
 

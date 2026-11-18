@@ -8,8 +8,10 @@
 
 namespace core::bus {
 
-// RAII handle for an EventBus subscription. The destructor unsubscribes; the
-// underlying handler is invoked at most until destruction returns.
+namespace detail { struct SubscriptionEntry; }
+
+// RAII handle for an EventBus subscription. Cancellation stops future
+// delivery; publishers that already acquired an active callback may finish.
 class CORE_EXPORT Subscription {
 public:
     Subscription() noexcept = default;
@@ -26,8 +28,8 @@ public:
 
 private:
     friend class EventBus;
-    explicit Subscription(std::shared_ptr<void> handle) noexcept;
-    std::shared_ptr<void> m_handle;
+    explicit Subscription(std::shared_ptr<detail::SubscriptionEntry> handle) noexcept;
+    std::shared_ptr<detail::SubscriptionEntry> m_handle;
 };
 
 } // namespace core::bus

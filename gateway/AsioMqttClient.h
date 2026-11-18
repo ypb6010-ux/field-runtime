@@ -78,13 +78,14 @@ private:
     void closeSocket();
 
     struct PacketWrite {
-        std::vector<std::uint8_t> packet;
+        std::shared_ptr<std::vector<std::uint8_t>> packet;
         std::function<void(bool)> done;
     };
 
     gateway_asio::io_context* m_io = nullptr;
     MqttNorthboundConfig m_config;
-    gateway_asio::ip::tcp::socket m_socket;
+    std::shared_ptr<gateway_asio::ip::tcp::socket> m_socket;
+    std::shared_ptr<int> m_lifetime = std::make_shared<int>(0);
     gateway_asio::ip::tcp::resolver m_resolver;
     std::unique_ptr<gateway_asio::steady_timer> m_pingTimer;
     std::unique_ptr<gateway_asio::steady_timer> m_reconnectTimer;

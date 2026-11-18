@@ -382,7 +382,7 @@ initial   = [0, 0, 0, 0]
 debounce_ms  = 30
 keepalive_ms = 5000
 coalesce     = true
-max_retries  = 1
+max_retries  = 0
 
 [[heartbeat]]
 module_id = "hb.tcp1"
@@ -571,7 +571,7 @@ range     = [0, 200]
     bool found = false;
     for (auto const& e : result.error()) {
         if (e.section.starts_with("sink_window") && e.field == "range"
-         && e.message.contains("FC16")) { found = true; break; }
+         && e.message.contains("Modbus write maximum 123")) { found = true; break; }
     }
     REQUIRE(found);
 }

@@ -54,9 +54,10 @@ components:
           items: { type: integer, minimum: 0, maximum: 65535 }
     ByteWrite:
       type: object
-      required: [target_id, payload]
+      required: [request_id, target_id, payload]
       additionalProperties: false
       properties:
+        request_id: { type: string, minLength: 1, maxLength: 64, pattern: '^[a-zA-Z0-9_-]+$' }
         target_id: { $ref: "#/components/schemas/Identifier" }
         payload:
           type: array
@@ -85,8 +86,9 @@ components:
         enabled: { type: boolean }
     PasswordUpdate:
       type: object
-      required: [password]
+      required: [password, current_password]
       properties:
+        current_password: { type: string, format: password, minLength: 1, maxLength: 256, description: Acting administrator password }
         password: { type: string, minLength: 8, maxLength: 256, format: password }
     Settings:
       type: object
@@ -185,6 +187,13 @@ paths:
       responses:
         "200": { $ref: "#/components/responses/Ok" }
         "401": { $ref: "#/components/responses/Unauthorized" }
+  /auth/ws-ticket:
+    post:
+      tags: [auth]
+      summary: Issue a one-use 20-second WebSocket ticket to a session with data:read
+      responses:
+        "200": { $ref: "#/components/responses/Ok" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
   /auth/logout:
     post:
       tags: [auth]
@@ -275,12 +284,14 @@ paths:
     get:
       tags: [data]
       summary: Paged history for one datapoint
+      description: Returns page, size, rows and hasMore. Set include_total=false to skip counting and omit total.
       parameters:
         - { name: id, in: query, required: true, schema: { $ref: "#/components/schemas/Identifier" } }
         - { name: from, in: query, schema: { type: integer, format: int64, minimum: 0 } }
         - { name: to, in: query, schema: { type: integer, format: int64, minimum: 0 } }
         - { $ref: "#/components/parameters/Page" }
         - { name: size, in: query, schema: { type: integer, minimum: 1, maximum: 5000, default: 200 } }
+        - { name: include_total, in: query, schema: { type: boolean, default: true } }
       responses:
         "200": { $ref: "#/components/responses/Ok" }
         "400": { $ref: "#/components/responses/BadRequest" }
@@ -293,10 +304,34 @@ paths:
         "200": { $ref: "#/components/responses/Ok" }
         "400": { $ref: "#/components/responses/BadRequest" }
   /control/config:
-    get: { tags: [control], summary: Read drivers devices routes actors targets policies and MQTT draft, responses: { "200": { $ref: "#/components/responses/Ok" } } }
-    put: { tags: [control], summary: Replace the complete control draft transactionally, responses: { "200": { $ref: "#/components/responses/Ok" }, "400": { $ref: "#/components/responses/BadRequest" } } }
+    get: { tags: [control], summary: Read the complete control draft and its revision, responses: { "200": { $ref: "#/components/responses/Ok" } } }
+    put:
+      tags: [control]
+      summary: Replace the draft if its revision still matches
+      parameters:
+        - { in: header, name: If-Match, required: true, schema: { type: string } }
+      description: Set confirm_clear to true to deliberately remove all existing control rows.
+      responses:
+        "200": { $ref: "#/components/responses/Ok" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "409": { description: Stale revision or unconfirmed clearing }
+        "428": { description: Read the draft before replacing it }
   /control/runtime:
-    get: { tags: [control], summary: Driver route lease and device feedback snapshots, responses: { "200": { $ref: "#/components/responses/Ok" } } }
+    get: { tags: [control], summary: Driver route lease transport and logging health snapshots, responses: { "200": { $ref: "#/components/responses/Ok" } } }
+  /control/transports/reconnect:
+    post:
+      tags: [control]
+      summary: Queue a Modbus TCP client or RTU reconnect (not confirmation of a connection)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [transport_id]
+              properties:
+                transport_id: { type: string }
+      responses: { "202": { $ref: "#/components/responses/Ok" }, "400": { $ref: "#/components/responses/BadRequest" } }
   /control/write:
     post:
       tags: [control]

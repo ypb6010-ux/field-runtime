@@ -2,13 +2,16 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "core/log/Logger.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <exception>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <variant>
 #include <vector>
@@ -46,55 +49,58 @@ LogLevel levelFromString(std::string const& s) noexcept {
 namespace {
 using Entry = std::variant<LogRecord, OperationRecord>;
 
-// Operation records and Warn+ system records are protected: never dropped
-// under overload. Only Trace/Debug system records are droppable.
-bool isDroppable(Entry const& e) {
-    auto const* sys = std::get_if<LogRecord>(&e);
-    return sys && sys->level < LogLevel::Info;
-}
+thread_local void const* dispatchingLogger = nullptr;
 } // namespace
 
 class Logger::Impl {
 public:
+    struct SinkSlot {
+        std::shared_ptr<ILogSink> sink;
+        SinkFailure failure;
+    };
+
     explicit Impl(int maxQueueDepth)
-        : cap(maxQueueDepth > 1 ? maxQueueDepth : 1) {
+        : cap(maxQueueDepth > 1 ? maxQueueDepth : 1),
+          ordinaryLimit(cap - (cap > 1 ? std::max(1, cap / 8) : 0)),
+          infoLimit(ordinaryLimit
+                    - (ordinaryLimit > 1 ? std::max(1, ordinaryLimit / 8) : 0)) {
         worker = std::thread([this] { run(); });
     }
 
     ~Impl() { stop(); }
 
     void stop() {
+        if (dispatchingLogger == this) return;
+        std::lock_guard joinLock(joinMtx);
         {
             std::lock_guard lk(mtx);
-            if (stopping) return;
             stopping = true;
         }
         cv.notify_all();
         if (worker.joinable()) worker.join();
     }
 
-    void enqueue(Entry e) {
-        std::unique_lock lk(mtx);
-        if (stopping) return;
-        if (int(queue.size()) >= cap) {
-            if (isDroppable(e)) {
+    bool enqueue(Entry e) {
+        bool const audit = std::holds_alternative<OperationRecord>(e);
+        {
+            std::lock_guard lk(mtx);
+            if (stopping) return false;
+            int const limit = audit ? cap
+                : std::get<LogRecord>(e).level >= LogLevel::Warn ? ordinaryLimit : infoLimit;
+            if (int(queue.size()) >= limit) {
                 dropped.fetch_add(1, std::memory_order_relaxed);
-                return;
+                if (audit) droppedOperations.fetch_add(1, std::memory_order_relaxed);
+                return false;
             }
-            // Protected record: wait for the dispatch thread to make room
-            // rather than dropping audit / error data.
-            spaceCv.wait(lk, [this] {
-                return stopping || int(queue.size()) < cap;
-            });
-            if (stopping) return;
+            queue.push_back(std::move(e));
+            ++enqueued;
         }
-        queue.push_back(std::move(e));
-        lk.unlock();
         cv.notify_one();
+        return true;
     }
 
     void run() {
-        std::vector<std::shared_ptr<ILogSink>> localSinks;
+        dispatchingLogger = this;
         std::deque<Entry> batch;
         for (;;) {
             {
@@ -105,74 +111,83 @@ public:
                     continue;
                 }
                 batch.swap(queue);
-                processing = true;   // batch is in flight (queue may now be empty)
             }
-            spaceCv.notify_all();
 
-            {
-                std::lock_guard sk(sinkMtx);
-                localSinks = sinks;
-            }
+            auto const localSinks = sinkSnapshot();
             for (auto& entry : batch) {
                 for (auto const& s : localSinks) {
-                    std::visit([&](auto const& rec) { s->write(rec); }, entry);
+                    try {
+                        std::visit([&](auto const& rec) { s->sink->write(rec); }, entry);
+                    } catch (std::exception const& error) {
+                        recordFailure(*s, error.what());
+                    } catch (...) {
+                        recordFailure(*s, "unknown sink write failure");
+                    }
                 }
+                bool notify;
+                {
+                    std::lock_guard lk(mtx);
+                    ++delivered;
+                    notify = flushing != 0;
+                }
+                if (notify) drainCv.notify_all();
             }
             batch.clear();
-
-            {
-                std::lock_guard lk(mtx);
-                processing = false;
-                drainedGen.fetch_add(1, std::memory_order_release);
-                drainCv.notify_all();
-            }
         }
-        // Final drain on shutdown so nothing queued is lost.
-        std::deque<Entry> tail;
-        {
-            std::lock_guard lk(mtx);
-            tail.swap(queue);
+        for (auto const& s : sinkSnapshot()) {
+            try { s->sink->flush(); }
+            catch (std::exception const& error) { recordFailure(*s, error.what()); }
+            catch (...) { recordFailure(*s, "unknown sink flush failure"); }
         }
-        {
-            std::lock_guard sk(sinkMtx);
-            localSinks = sinks;
-        }
-        for (auto& entry : tail) {
-            for (auto const& s : localSinks) {
-                std::visit([&](auto const& rec) { s->write(rec); }, entry);
-            }
-        }
-        for (auto const& s : localSinks) s->flush();
-        drainedGen.fetch_add(1, std::memory_order_release);
-        drainCv.notify_all();
+        dispatchingLogger = nullptr;
     }
 
     void flush() {
-        // Wait until nothing is queued AND no batch is mid-delivery. Checking
-        // only `queue.empty()` would return early in the window after the
-        // dispatch thread swaps the queue out but before it writes the batch
-        // to the sinks (the flaky race).
+        if (dispatchingLogger == this) return;
         std::unique_lock lk(mtx);
-        drainCv.wait(lk, [this] {
-            return stopping || (queue.empty() && !processing);
-        });
+        auto const target = enqueued;
+        ++flushing;
+        drainCv.wait(lk, [this, target] { return delivered >= target; });
+        --flushing;
+    }
+
+    void recordFailure(SinkSlot& slot, char const* message) noexcept {
+        sinkFailureTotal.fetch_add(1, std::memory_order_relaxed);
+        try {
+            std::lock_guard lk(sinkMtx);
+            ++slot.failure.failures;
+            slot.failure.lastError = std::string_view(message).substr(0, 512);
+        } catch (...) {
+            // The cumulative counter still reports the failure.
+        }
+    }
+
+    std::vector<std::shared_ptr<SinkSlot>> sinkSnapshot() {
+        std::lock_guard lk(sinkMtx);
+        return sinks;
     }
 
     int                             cap;
+    int                             ordinaryLimit;
+    int                             infoLimit;
+    std::mutex                      joinMtx;
     std::mutex                      mtx;
     std::condition_variable         cv;        // queue not empty
-    std::condition_variable         spaceCv;   // queue has room
     std::condition_variable         drainCv;   // queue drained
     std::deque<Entry>               queue;
     bool                            stopping   = false;
-    bool                            processing = false;   // a batch is mid-delivery
+    std::uint64_t                   enqueued = 0;
+    std::uint64_t                   delivered = 0;
+    std::size_t                     flushing = 0;
     std::atomic<std::uint64_t>      dropped{0};
-    std::atomic<std::uint64_t>      drainedGen{0};
+    std::atomic<std::uint64_t>      droppedOperations{0};
+    std::atomic<std::uint64_t>      sinkFailureTotal{0};
 
     mutable std::mutex              filterMtx;
     LogFilter                       coreFilter;    // gate, guarded by filterMtx
     std::mutex                      sinkMtx;
-    std::vector<std::shared_ptr<ILogSink>> sinks;  // guarded by sinkMtx
+    std::vector<std::shared_ptr<SinkSlot>> sinks;  // guarded by sinkMtx
+    std::uint64_t nextSinkId = 0;
 
     std::thread                     worker;
 };
@@ -210,13 +225,20 @@ LogFilter Logger::filter() const {
 void Logger::addSink(std::shared_ptr<ILogSink> sink) {
     if (!sink) return;
     std::lock_guard lk(m_impl->sinkMtx);
-    m_impl->sinks.push_back(std::move(sink));
+    m_impl->sinks.push_back(std::make_shared<Impl::SinkSlot>(
+        Impl::SinkSlot{std::move(sink), {++m_impl->nextSinkId, 0, {}}}));
 }
 
 void Logger::removeSink(ILogSink* sink) {
-    std::lock_guard lk(m_impl->sinkMtx);
-    std::erase_if(m_impl->sinks,
-                  [sink](auto const& s) { return s.get() == sink; });
+    std::vector<std::shared_ptr<Impl::SinkSlot>> removed;
+    {
+        std::lock_guard lk(m_impl->sinkMtx);
+        std::erase_if(m_impl->sinks, [sink, &removed](auto const& s) {
+            if (s->sink.get() != sink) return false;
+            removed.push_back(s);
+            return true;
+        });
+    }
 }
 
 void Logger::log(LogRecord rec) {
@@ -229,15 +251,19 @@ void Logger::log(LogRecord rec) {
 }
 
 void Logger::logOperation(OperationRecord rec) {
+    (void)tryLogOperation(std::move(rec));
+}
+
+bool Logger::tryLogOperation(OperationRecord rec) {
     if (rec.ts == LogTime{}) rec.ts = std::chrono::system_clock::now();
     if (rec.category.empty()) rec.category = "audit";
     {
         // Audit is gated on the category axis only (see LogFilter); a raised
         // level threshold never drops it, but disabling its category does.
         std::lock_guard lk(m_impl->filterMtx);
-        if (!m_impl->coreFilter.passes(rec)) return;
+        if (!m_impl->coreFilter.passes(rec)) return true;
     }
-    m_impl->enqueue(Entry{std::move(rec)});
+    return m_impl->enqueue(Entry{std::move(rec)});
 }
 
 void Logger::logf(LogLevel level, std::string category, std::string source,
@@ -256,6 +282,23 @@ void Logger::flush()             { m_impl->flush(); }
 void Logger::stop()              { m_impl->stop(); }
 std::uint64_t Logger::droppedCount() const {
     return m_impl->dropped.load(std::memory_order_relaxed);
+}
+
+std::uint64_t Logger::droppedOperationCount() const {
+    return m_impl->droppedOperations.load(std::memory_order_relaxed);
+}
+
+std::uint64_t Logger::sinkFailureCount() const {
+    return m_impl->sinkFailureTotal.load(std::memory_order_relaxed);
+}
+
+std::vector<Logger::SinkFailure> Logger::sinkFailures() const {
+    std::lock_guard lk(m_impl->sinkMtx);
+    std::vector<SinkFailure> out;
+    for (auto const& slot : m_impl->sinks) {
+        if (slot->failure.failures) out.push_back(slot->failure);
+    }
+    return out;
 }
 
 } // namespace core::log

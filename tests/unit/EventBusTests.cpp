@@ -178,6 +178,18 @@ TEST_CASE("EventBus tolerates handler that subscribes during dispatch",
     REQUIRE(innerCalls == 1);   // now visible
 }
 
+TEST_CASE("EventBus skips a snapshot entry cancelled before its turn", "[bus]") {
+    core::bus::EventBus bus;
+    core::bus::Subscription later;
+    int delivered = 0;
+    auto earlier = bus.subscribe<Foo>([&](Foo const&) { later.cancel(); });
+    later = bus.subscribe<Foo>([&](Foo const&) { ++delivered; });
+    bus.publish(Foo{42});
+    REQUIRE(delivered == 0);
+    REQUIRE(bus.stats().totalDelivered == 1);
+    REQUIRE(bus.stats().activeSubscribers == 1);
+}
+
 TEST_CASE("EventBus is safe under concurrent publish from many threads",
           "[bus][thread]") {
     core::bus::EventBus bus;

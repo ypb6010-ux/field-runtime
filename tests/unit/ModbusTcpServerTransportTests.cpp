@@ -185,7 +185,7 @@ TEST_CASE("Server writeBatch updates the table observable by clients",
     REQUIRE(r.values == core::RegisterWords{0x1111, 0x2222, 0x3333});
 }
 
-TEST_CASE("Server publishes ServerWriteEvent on dataWritten",
+TEST_CASE("Server publishes write events for remote writes but not local mirrors",
           "[server][event]") {
     auto port = nextServerPort();
     bus::EventBus bus;
@@ -202,6 +202,9 @@ TEST_CASE("Server publishes ServerWriteEvent on dataWritten",
             eventCount.fetch_add(1);
         });
 
+    REQUIRE(srv.writeBatch({core::RegisterTable::HoldingRegister, 5, {7, 8}}).ok);
+    REQUIRE(eventCount.load() == 0);
+
     transport::ModbusTcpClientTransport client(clientCfg(port));
     REQUIRE(client.connect().has_value());
 
@@ -215,7 +218,7 @@ TEST_CASE("Server publishes ServerWriteEvent on dataWritten",
         && std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(5ms);
     }
-    REQUIRE(eventCount.load() >= 1);
+    REQUIRE(eventCount.load() == 1);
 
     std::lock_guard lk(capMtx);
     REQUIRE(captured.transportId == "server.test");

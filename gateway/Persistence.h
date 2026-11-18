@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -29,6 +30,13 @@ struct TelemetryRow {
     std::int64_t ts = 0;
 };
 
+struct TelemetrySample {
+    std::string id;
+    dp::Value value;
+    dp::DpState state;
+    dp::Timestamp timestamp;
+};
+
 class Persistence {
 public:
     Persistence();
@@ -43,11 +51,7 @@ public:
     bool enabled() const;
     PersistenceConfig const& config() const;
 
-    std::optional<std::int64_t> insertTelemetry(std::string const& dpId,
-                                                dp::Value const& value,
-                                                dp::DpState state,
-                                                dp::Timestamp timestamp,
-                                                std::string& error);
+    bool insertTelemetry(std::span<TelemetrySample const> samples, std::string& error);
     bool markPublished(std::int64_t rowId, std::string& error);
     std::vector<TelemetryRow> pendingTelemetry(int limit, std::string& error);
     bool prune(std::string& error);

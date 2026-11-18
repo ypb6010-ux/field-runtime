@@ -5,6 +5,7 @@
 #include "AdminControllers.h"
 #include "AuthControllers.h"
 #include "Envelope.h"
+#include "DbSupport.h"
 
 #include <algorithm>
 #include <cctype>
@@ -136,7 +137,7 @@ void registerAdminControllers() {
                         page * size);
                 }
                 cb(ok(resultToArray(r)));
-            } catch (DrogonDbException const& e) { cb(fail(4000, e.base().what(), k500InternalServerError)); }
+            } catch (DrogonDbException const& e) { cb(internalError(e.base().what())); }
         }, {Get});
 
     // GET /audit?page=&size=&since=<epoch-ms>
@@ -171,7 +172,7 @@ void registerAdminControllers() {
                           size,
                           page * size);
                 cb(ok(resultToArray(r)));
-            } catch (DrogonDbException const& e) { cb(fail(4000, e.base().what(), k500InternalServerError)); }
+            } catch (DrogonDbException const& e) { cb(internalError(e.base().what())); }
         }, {Get});
 
     // GET /system/settings  → { key: value }
@@ -182,7 +183,7 @@ void registerAdminControllers() {
                 for (auto const& row : db()->execSqlSync("SELECT key,value_json FROM settings"))
                     d[row["key"].as<std::string>()] = parseJsonOr(row["value_json"].as<std::string>(), Json::Value(row["value_json"].as<std::string>()));
                 cb(ok(d));
-            } catch (DrogonDbException const& e) { cb(fail(4000, e.base().what(), k500InternalServerError)); }
+            } catch (DrogonDbException const& e) { cb(internalError(e.base().what())); }
         }, {Get});
 
     // PUT /system/settings  { key: value, ... }
@@ -200,18 +201,13 @@ void registerAdminControllers() {
                 }
             }
             try {
-                db()->execSqlSync("BEGIN IMMEDIATE");
-                try {
+                withDbTransaction(db(), [&](DbClientPtr const& tx) {
                 for (auto const& k : j->getMemberNames())
-                    db()->execSqlSync("INSERT INTO settings(key,value_json) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value_json=$2",
+                    tx->execSqlSync("INSERT INTO settings(key,value_json) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value_json=$2",
                                       k, jsonCol((*j)[k]));
-                    db()->execSqlSync("COMMIT");
-                } catch (...) {
-                    try { db()->execSqlSync("ROLLBACK"); } catch (...) {}
-                    throw;
-                }
+                });
                 cb(ok());
-            } catch (DrogonDbException const& e) { cb(fail(4000, e.base().what(), k500InternalServerError)); }
+            } catch (std::exception const& e) { cb(internalError(e.what())); }
         }, {Put});
 
     // GET /users
@@ -219,7 +215,7 @@ void registerAdminControllers() {
         [](HttpRequestPtr const&, std::function<void(HttpResponsePtr const&)>&& cb) {
             try { cb(ok(resultToArray(db()->execSqlSync(
                 "SELECT id,username,role_id,enabled,created_at,last_login_at FROM users ORDER BY id")))); }
-            catch (DrogonDbException const& e) { cb(fail(4000, e.base().what(), k500InternalServerError)); }
+            catch (DrogonDbException const& e) { cb(internalError(e.base().what())); }
         }, {Get});
 
     // POST /users {username,role,password}
@@ -258,9 +254,9 @@ void registerAdminControllers() {
                                   role, (*j).get("enabled", 1).asBool() ? 1 : 0);
                 cb(ok());
             } catch (DrogonDbException const& e) {
-                cb(fail(4000, e.base().what(), k500InternalServerError));
+                cb(internalError(e.base().what()));
             } catch (std::exception const& e) {
-                cb(fail(4001, e.what(), k500InternalServerError));
+                cb(internalError(e.what()));
             }
         }, {Post});
 
@@ -302,7 +298,7 @@ void registerAdminControllers() {
                 invalidateSessionsForUser(
                     existing[0]["username"].as<std::string>());
                 cb(ok());
-            } catch (DrogonDbException const& e) { cb(fail(4000, e.base().what(), k500InternalServerError)); }
+            } catch (DrogonDbException const& e) { cb(internalError(e.base().what())); }
         }, {Put});
 
     // DELETE /users/{id}
@@ -329,7 +325,7 @@ void registerAdminControllers() {
                     existing[0]["username"].as<std::string>());
                 cb(ok());
             }
-            catch (DrogonDbException const& e) { cb(fail(4000, e.base().what(), k500InternalServerError)); }
+            catch (DrogonDbException const& e) { cb(internalError(e.base().what())); }
         }, {Delete});
 
     // PUT /users/{id}/password {password}
@@ -338,16 +334,33 @@ void registerAdminControllers() {
            std::function<void(HttpResponsePtr const&)>&& cb,
            std::string id) {
             auto j = req->getJsonObject();
-            if (!j || !(*j)["password"].isString()) {
-                cb(fail(1001, "password is required"));
+            if (!j || !(*j)["password"].isString() || !(*j)["current_password"].isString()) {
+                cb(fail(1001, "password and administrator current_password are required"));
                 return;
             }
             auto const password = (*j)["password"].asString();
-            if (password.size() < 8 || password.size() > 256) {
+            auto const current = (*j)["current_password"].asString();
+            if (password.size() < 8 || password.size() > 256 || current.empty() || current.size() > 256) {
                 cb(fail(1001, "password must contain 8..256 characters"));
                 return;
             }
+            auto const actor = req->attributes()->get<std::string>("auth_username");
+            auto const authorization = req->getHeader("authorization");
+            auto const token = authorization.starts_with("Bearer ") ? authorization.substr(7) : std::string{};
+            if (!admitPasswordStepUp(actor, req->peerAddr().toIp())) {
+                cb(fail(2005, "too many password verification attempts", k429TooManyRequests));
+                return;
+            }
+            auto reply = std::make_shared<std::function<void(HttpResponsePtr const&)>>(std::move(cb));
+            if (!postAuthWork([reply, actor, token, id, current, password] {
+            auto const& cb = *reply;
             try {
+                std::lock_guard guard(credentialWriteMutex());
+                if (!sessionHasPermission(token, "user:manage")
+                    || !verifyAccountPassword(actor, current)) {
+                    cb(fail(2003, "administrator re-authentication failed", k403Forbidden));
+                    return;
+                }
                 auto existing = db()->execSqlSync(
                     "SELECT username FROM users WHERE id=$1", id);
                 if (existing.empty()) {
@@ -361,11 +374,9 @@ void registerAdminControllers() {
                 invalidateSessionsForUser(
                     existing[0]["username"].as<std::string>());
                 cb(ok());
-            } catch (DrogonDbException const& e) {
-                cb(fail(4000, e.base().what(), k500InternalServerError));
-            } catch (std::exception const& e) {
-                cb(fail(4001, e.what(), k500InternalServerError));
-            }
+            } catch (DrogonDbException const& e) { cb(internalError(e.base().what())); }
+              catch (std::exception const& e) { cb(internalError(e.what())); }
+            })) (*reply)(fail(2005, "authentication is busy", k503ServiceUnavailable));
         }, {Put});
 
     // POST /system/maintenance/cleanup-samples
@@ -384,7 +395,7 @@ void registerAdminControllers() {
                     Json::UInt64(result.affectedRows());
                 cb(ok(data));
             } catch (DrogonDbException const& e) {
-                cb(fail(4000, e.base().what(), k500InternalServerError));
+                cb(internalError(e.base().what()));
             }
         }, {Post});
 
@@ -407,7 +418,7 @@ void registerAdminControllers() {
                     arr.append(o);
                 }
                 cb(ok(arr));
-            } catch (DrogonDbException const& e) { cb(fail(4000, e.base().what(), k500InternalServerError)); }
+            } catch (DrogonDbException const& e) { cb(internalError(e.base().what())); }
         }, {Get});
 }
 

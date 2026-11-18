@@ -50,6 +50,7 @@ public:
     std::vector<PeerSession> peerSessions() const override;
 
     std::expected<void, std::string> connect()    override;
+    std::expected<void, std::string> connect(std::stop_token cancel) override;
     void                             disconnect() override;
 
     sched::RequestScheduler& scheduler() override;

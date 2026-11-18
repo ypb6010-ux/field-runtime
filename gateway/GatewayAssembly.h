@@ -5,6 +5,8 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
@@ -41,6 +43,7 @@ namespace core::gateway {
 struct ControlConfig {
     std::string listenAddress = "127.0.0.1";
     int listenPort = 0;
+    int maxConnections = 32;
     std::string authToken;
 };
 
@@ -142,6 +145,9 @@ private:
                               dp::Timestamp timestamp);
     void publishMqttRow(TelemetryRow const& row);
     void publishMqttSnapshot();
+    void runTelemetryWriter();
+    void startTelemetry();
+    void stopTelemetry();
     void backfillPersistenceOnce();
     void startPersistenceBackfillPump();
     void startMqttSnapshotPump();
@@ -189,7 +195,23 @@ private:
     std::unique_ptr<gateway_asio::steady_timer> m_mqttSnapshotTimer;
     std::unique_ptr<gateway_asio::steady_timer> m_backfillTimer;
     std::unique_ptr<AsioMqttClient> m_mqtt;
+    struct MqttCommandResult {
+        std::optional<std::string> response;
+        std::chrono::steady_clock::time_point expires{};
+    };
+    // Owned by the gateway I/O thread. Never evict an in-flight command.
+    std::unordered_map<std::string, MqttCommandResult> m_mqttCommands;
     std::unique_ptr<Persistence> m_persistence;
+    std::mutex m_telemetryMtx;
+    std::condition_variable m_telemetryReady;
+    std::deque<TelemetrySample> m_telemetryQueue;
+    std::vector<std::int64_t> m_ackQueue;
+    std::vector<std::int64_t> m_processedAcks;
+    std::optional<std::vector<TelemetryRow>> m_pendingRows;
+    std::thread m_telemetryWriter;
+    bool m_telemetryAccepting = false;
+    bool m_backfillRequested = false;
+    std::uint64_t m_droppedTelemetry = 0;
     // telemetry rows handed to MQTT but not yet PUBACK'd. Guards the backfill
     // pump from re-publishing a row already in flight (QoS1, delayed acks).
     std::unordered_set<std::int64_t> m_inflightRows;
@@ -201,7 +223,7 @@ private:
     std::string m_configDir;
     std::vector<std::thread> m_connectThreads;
     std::atomic_bool m_started{false};
-    std::shared_ptr<std::atomic_bool> m_callbackLifetime =
+    std::atomic<std::shared_ptr<std::atomic_bool>> m_callbackLifetime =
         std::make_shared<std::atomic_bool>(false);
 };
 

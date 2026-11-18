@@ -25,11 +25,17 @@ struct DpSnap {
     core::dp::Value value;
     std::string state;
     std::int64_t ts = 0;
+    std::uint64_t revision = 0;
 };
 struct TpSnap {
     std::string id;
     std::string kind;
     std::string state;
+};
+struct LogHealthSnap {
+    std::uint64_t dropped = 0;
+    std::uint64_t auditDropped = 0;
+    std::uint64_t sinkFailures = 0;
 };
 struct DriverSnap {
     std::string id;
@@ -84,6 +90,7 @@ public:
 
     std::vector<DpSnap> datapoints() const;
     std::vector<TpSnap> transports() const;
+    LogHealthSnap loggingHealth() const;
     std::vector<DriverSnap> drivers() const;
     std::vector<RouteSnap> routes() const;
     std::vector<LeaseSnap> leases() const;
@@ -99,6 +106,8 @@ public:
                       std::function<void(bool, std::string)> done);
     bool activateRoute(std::string deviceId, std::string routeId,
                        std::function<void(bool, std::string)> done);
+    void requestReconnect(std::string transportId,
+                          std::function<void(bool, std::string)> done);
 
 private:
     void schedulePump();
@@ -114,7 +123,9 @@ private:
 
     mutable std::mutex m_mtx;
     std::vector<DpSnap> m_dps;
+    std::uint64_t m_snapshotRevision = 0; // Incremented only on the runtime I/O executor.
     std::vector<TpSnap> m_tps;
+    LogHealthSnap m_logging;
     std::vector<DriverSnap> m_drivers;
     std::vector<RouteSnap> m_routes;
     std::vector<LeaseSnap> m_leases;

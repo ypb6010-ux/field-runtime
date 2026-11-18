@@ -435,8 +435,10 @@ project   = "field_gateway_modbus"
 log_level = "info"               # trace/debug/info/warn/error/critical
 
 [control]
+listen_address = "127.0.0.1"
 listen_port = 15022              # 控制口端口
-# token = "..."                  # 写面鉴权 token
+max_connections = 32            # 并发 TCP 会话，含未认证，范围 1..1024
+# auth_token = "..."             # 写操作鉴权；留空则禁用写操作
 
 [northbound.mqtt]
 enable       = true
@@ -445,7 +447,7 @@ port         = 1883
 client_id    = "field_gateway"
 keepalive_s  = 30
 topic_prefix = "field"           # 上送主题前缀 field/<dp>
-command_topic_prefix = "field/control" # 订阅 <prefix>/<actor>/<target>
+command_topic_prefix = "field/control" # 订阅 <prefix>/<actor>/<target>/<request_id>
 qos          = 1                 # 0 或 1(QoS1 带 PUBACK 确认)
 
 [persistence]
@@ -532,7 +534,25 @@ min_priority = 1
 - Modbus 冲突按端点、寄存器表、地址区间和位掩码判断；MQTT 按 broker、topic 和 JSON Pointer 判断。
 - `exclusive_lease` 与 `priority_lease` 的租约按实际地址冲突，不只按目标 ID；路由切换会释放该设备租约。
 - 厂商适配器实现 `include/core/driver/DriverApi.h` 的 C ABI。每个驱动在独立串行工作线程调用厂商 SDK，避免阻塞 Asio 线程；SDK 进程崩溃仍会影响整个服务，部署端应由 systemd/服务管理器拉起。
-- MQTT 命令主题为 `<command_topic_prefix>/<actor>/<target>`，payload 为原始字节；broker ACL 必须限制 actor 只能发布自己的主题。MQTT 订阅端无法可靠获得发布者 client ID，不能仅靠 payload 自报身份。
+- MQTT 命令主题为 `<command_topic_prefix>/<actor>/<target>/<request_id>`，payload 仍为原始字节；broker ACL 必须限制 actor 只能发布自己的主题。MQTT 订阅端无法可靠获得发布者 client ID，不能仅靠 payload 自报身份。
+- Gateway Modbus TCP Server 仅接受配置的 `slave_id`；Client 也校验响应 Unit ID。TCP 和 RTU 的 `reconnect_interval_ms = 0` 禁用自动恢复，不禁用手动重连。TCP 使用有上限的退避；RTU 请求超时后关闭串口，等一个重连间隔再重开，以免把紧接着到达的迟响应交给下一笔事务。设备响应慢时应优先调大请求超时。
+- Gateway 的 Asio Modbus TCP Client 每条连接仅允许一笔完整事务；配置必须使用 `scheduler.max_inflight = 1`，可保留不同的排队优先级策略。已有大于 1 的配置需在升级前调整，否则会被拒绝。
+
+控制 TCP 的连接上限从独立 Gateway 的启动 TOML 读取，缺省 32，修改后重启生效。
+达到上限时服务端直接关闭新连接，现有会话不受影响；`status` 可查看当前、上限与累计拒绝数。
+这不是登录速率或空闲时间限制；`status/live/help` 不要求认证，其他控制命令继续要求 token。
+控制口不是 Web HTTP 端口，也不是 Modbus Server 的 `max_clients`；建议仅绑定回环或隔离管理网。
+
+#### SQLite 日志的同步与失败语义
+
+Gateway 的 `logs` 和 telemetry 可共用同一数据库文件，但使用独立 SQLite 连接。
+Telemetry 显式设 `synchronous=NORMAL`，日志连接使用 WAL 并保留 SQLite 构建的默认同步级别，
+不继承 telemetry 的设置。日志逐条提交，遇到写锁最多按 2 秒 busy timeout 等待。
+开启、写入或裁剪失败计入日志输出失败，和队列丢弃计数分别统计；失败的记录不会自动重试。
+
+高等级日志和操作审计有独立的预留空间，但满载时仍允许丢弃。`Logger::flush()`
+只表示队列中的写入已尝试，不证明成功落盘。要求掉电后仍可追溯的现场审计，应使用
+专用耐久审计链路，并明确写失败时的业务策略；不能单靠这份 SQLite 日志判断是否安全完成控制。
 
 ---
 
@@ -593,12 +613,16 @@ ok
 
 1. 操作箱 Modbus 写入由连接会话和来源 IP 识别 actor，授权成功后才更新寄存器并转发。
 2. Web `/api/v1/control/write`、控制 TCP `write` 和内部转换引擎按逻辑 target 写入。
-3. MQTT 订阅 `<command_topic_prefix>/<actor>/<target>`，按 actor、target 和策略执行写入，并发布控制结果。
+3. MQTT 订阅 `<command_topic_prefix>/<actor>/<target>/<request_id>`，按 actor、target 和策略执行写入，并向 `<topic_prefix>/control_ack/<actor>/<target>/<request_id>` 发布结果。
 4. 路由切换会释放该设备的现有租约，防止旧协议控制权残留到新路由。
 5. 同一设备开放多个协议时，FieldRuntime 只启用一条可写路由；若最终控制权由设备自身处理，可使用 `device_decides`。
 
 MQTT 协议本身不能让订阅端可靠获得发布者 client ID。因此生产部署必须在 broker ACL 中限制
 actor 只能发布自己的命令主题，不能仅信任主题或 payload 中自报的身份。
+请求 ID 长度为 1–64，只支持字母、数字、下划线和连字符。升级时需同步修改发布端、回执订阅和
+broker ACL；旧主题不会执行。重试须使用同一 ID、同一命令，不能发送 retained 命令。
+同一运行实例按 actor、target 和请求 ID 去重，处理中的记录不会被淘汰，已完成结果保留 10 分钟；
+最多保留 4096 条，满后拒绝新请求。去重不跨重启或成功的配置热重载，不是永久的 exactly-once 保证。
 
 ### 10.3 Web 配置范围
 
@@ -609,7 +633,7 @@ Web Console 的“设备与控制”页面及 `/api/v1/control/*` API 覆盖：
 - 设备、候选协议路由、当前 active 路由和在线切换。
 - 控制目标地址、actor 来源匹配、优先级和租约策略。
 - MQTT 发布前缀、控制命令前缀、QoS 和发布周期。
-- 当前租约、设备反馈数据、驱动状态和按字节写入测试。
+- 当前租约、设备反馈数据、驱动状态、按字节写入测试、TCP/RTU 重连受理与实时状态、日志丢弃/失败计数。
 
 Web 只保存驱动库文件名，不接受任意路径或上传并执行动态库。驱动必须由部署流程预先放入
 `FIELDRUNTIME_DRIVER_DIR` 或默认的 `<配置目录>/drivers`。

@@ -105,6 +105,7 @@ private:
     mutable std::mutex                   m_mtx;
     std::atomic<bool>                    m_inFlight{false};
     std::atomic<std::uint64_t>           m_runGeneration{0};
+    std::shared_ptr<int> m_lifetime = std::make_shared<int>(0);
 };
 
 } // namespace core::module

@@ -77,7 +77,10 @@ private:
 
     config::TransportConfig m_cfg;
     gateway_asio::io_context* m_io = nullptr;
-    gateway_asio::ip::tcp::socket m_socket;
+    std::shared_ptr<gateway_asio::ip::tcp::socket> m_socket;
+    std::shared_ptr<int> m_lifetime = std::make_shared<int>(0);
+    std::atomic<std::uint64_t> m_generation{0};
+    int m_reconnectFailures = 0;
     std::unique_ptr<sched::RequestScheduler> m_scheduler;
     std::unique_ptr<gateway_asio::steady_timer> m_reconnectTimer;
     std::unique_ptr<gateway_asio::steady_timer> m_connectTimer;
@@ -85,6 +88,8 @@ private:
     std::atomic<transport::ConnectionState> m_state{transport::ConnectionState::Disconnected};
     std::atomic<std::uint16_t> m_transactionId{1};
     std::mutex m_socketMtx;
+    std::shared_ptr<std::atomic_bool> m_transactionActive =
+        std::make_shared<std::atomic_bool>(false);
     mutable std::mutex m_cacheMtx;
     std::map<int, std::uint16_t> m_hrCache;
 };

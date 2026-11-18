@@ -143,7 +143,8 @@ bool RuntimeHost::validate(std::string const& tomlPath, std::string& error) {
             return false;
         }
     } catch (std::exception const& exception) {
-        error = exception.what();
+        std::cerr << "runtime config validation: " << exception.what() << '\n';
+        error = "config failed to load (see server log)";
         return false;
     } catch (...) {
         error = "config validation failed with an unknown error";
@@ -160,7 +161,6 @@ bool RuntimeHost::reload(std::string const& tomlPath) {
 
     struct ReloadState {
         std::unique_ptr<core::gateway::GatewayAssembly> candidate;
-        std::unique_ptr<core::gateway::GatewayAssembly> retired;
         bool applied = false;
     };
     auto state = std::make_shared<ReloadState>();
@@ -185,7 +185,6 @@ bool RuntimeHost::reload(std::string const& tomlPath) {
             try {
                 m_assembly->start();
                 state->applied = true;
-                state->retired = std::move(previous);
             } catch (...) {
                 auto failed = std::move(m_assembly);
                 failed->stop();
@@ -195,22 +194,20 @@ bool RuntimeHost::reload(std::string const& tomlPath) {
                 } catch (...) {
                     m_running.store(false, std::memory_order_release);
                 }
-                state->retired = std::move(failed);
             }
+            // Retire on the I/O executor. Each stopped run invalidates its
+            // callbacks; a no-op posted here would not fence a pending DNS
+            // completion or other operation not yet ready for dispatch.
         });
     if (!dispatched) return false;
 
-    // stop() cancels the old graph's asio operations. Run one io barrier before
-    // destroying it so their cancellation handlers cannot dereference a
-    // transport after its owner has gone away.
-    if (!runOnIoAndWait([] {})) return false;
-    state->retired.reset();
     if (!state->applied) return false;
 
     {
         std::lock_guard snapshotLock(m_mtx);
         m_dps.clear();
         m_tps.clear();
+        m_logging = {};
     }
     return true;
 }
@@ -244,6 +241,7 @@ void RuntimeHost::stop() {
         std::lock_guard snapshotLock(m_mtx);
         m_dps.clear();
         m_tps.clear();
+        m_logging = {};
     }
 }
 
@@ -291,6 +289,7 @@ void RuntimeHost::schedulePump() {
         std::vector<core::control::DeviceRoute> routes;
         std::vector<core::control::LeaseSnapshot> leases;
         std::vector<core::gateway::GatewayDriverDataSnapshot> driverData;
+        LogHealthSnap logging;
         try {
             dps = m_assembly->datapointSnapshots();
             tps = m_assembly->transportSnapshots();
@@ -298,6 +297,9 @@ void RuntimeHost::schedulePump() {
             routes = m_assembly->deviceRoutes();
             leases = m_assembly->controlLeases();
             driverData = m_assembly->driverDataSnapshots();
+            auto const& logger = m_assembly->logger();
+            logging = {logger.droppedCount(), logger.droppedOperationCount(),
+                       logger.sinkFailureCount()};
         } catch (std::exception const& exception) {
             std::cerr << "RuntimeHost snapshot failed: "
                       << exception.what() << "\n";
@@ -309,10 +311,11 @@ void RuntimeHost::schedulePump() {
             return;
         }
         std::vector<DpSnap> ds;
+        auto const revision = ++m_snapshotRevision;
         ds.reserve(dps.size());
         for (auto const& d : dps) {
             ds.push_back({d.id, d.value, core::gateway::json::dpState(d.state),
-                          core::gateway::json::timestampMs(d.timestamp)});
+                          core::gateway::json::timestampMs(d.timestamp), revision});
         }
         std::vector<TpSnap> ts;
         ts.reserve(tps.size());
@@ -341,6 +344,7 @@ void RuntimeHost::schedulePump() {
             std::lock_guard lk(m_mtx);
             m_dps = std::move(ds);
             m_tps = std::move(ts);
+            m_logging = logging;
             m_drivers = std::move(driverSnaps);
             m_routes = std::move(routeSnaps);
             m_leases = std::move(leaseSnaps);
@@ -358,6 +362,22 @@ std::vector<DpSnap> RuntimeHost::datapoints() const {
 std::vector<TpSnap> RuntimeHost::transports() const {
     std::lock_guard lk(m_mtx);
     return m_tps;
+}
+
+LogHealthSnap RuntimeHost::loggingHealth() const {
+    std::lock_guard lk(m_mtx);
+    return m_logging;
+}
+
+void RuntimeHost::requestReconnect(
+    std::string transportId, std::function<void(bool, std::string)> done) {
+    if (!running()) { done(false, "runtime not running"); return; }
+    gateway_asio::post(m_io, [this, transportId = std::move(transportId), done = std::move(done)] {
+        if (!running() || !m_assembly) { done(false, "runtime not running"); return; }
+        if (!m_assembly->hasTransport(transportId)) { done(false, "unknown transport"); return; }
+        if (!m_assembly->reconnectTransport(transportId)) { done(false, "reconnect unsupported"); return; }
+        done(true, {});
+    });
 }
 
 std::vector<DriverSnap> RuntimeHost::drivers() const {

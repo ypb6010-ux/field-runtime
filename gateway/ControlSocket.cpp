@@ -156,6 +156,8 @@ ControlSocket::~ControlSocket() {
 
 void ControlSocket::start() {
     if (m_started) return;
+    if (m_config.maxConnections < 1 || m_config.maxConnections > 1024)
+        throw std::runtime_error("control.max_connections must be in 1..1024");
     m_started = true;
 
     gateway_error_code ec;
@@ -179,11 +181,13 @@ void ControlSocket::start() {
         throw std::runtime_error("control listen failed: " + ec.message());
     }
 
+    m_run = std::make_shared<int>(0);
     startAccept();
 }
 
 void ControlSocket::stop() {
     m_started = false;
+    m_run.reset();
     gateway_error_code ignored;
     if (m_acceptor && m_acceptor->is_open()) {
         m_acceptor->cancel(ignored);
@@ -203,8 +207,9 @@ void ControlSocket::stop() {
 void ControlSocket::startAccept() {
     if (!m_started || !m_acceptor) return;
     auto socket = std::make_shared<TcpSocket>(*m_io);
-    m_acceptor->async_accept(*socket, [this, socket](gateway_error_code const& ec) {
-        if (!m_started) return;
+    m_acceptor->async_accept(*socket, [this, run = std::weak_ptr<int>(m_run), socket]
+                            (gateway_error_code const& ec) {
+        if (run.expired()) return;
         if (!ec) handleClient(socket);
         startAccept();
     });
@@ -212,6 +217,12 @@ void ControlSocket::startAccept() {
 
 void ControlSocket::handleClient(std::shared_ptr<TcpSocket> socket) {
     static constexpr std::size_t kMaxCommandBytes = 64 * 1024;
+    if (m_clients.size() >= static_cast<std::size_t>(m_config.maxConnections)) {
+        ++m_rejectedConnections;
+        gateway_error_code ignored;
+        socket->close(ignored);
+        return;
+    }
     m_clients.insert(socket);
     auto buffer =
         std::make_shared<gateway_asio::streambuf>(kMaxCommandBytes);
@@ -223,8 +234,12 @@ void ControlSocket::readCommand(std::shared_ptr<TcpSocket> socket,
                                 std::shared_ptr<gateway_asio::streambuf> buffer,
                                 std::shared_ptr<bool> authenticated) {
     gateway_asio::async_read_until(*socket, *buffer, '\n',
-        [this, socket, buffer, authenticated](gateway_error_code const& ec, std::size_t) {
+        [this, run = std::weak_ptr<int>(m_run), socket, buffer, authenticated]
+        (gateway_error_code const& ec, std::size_t) {
+            if (run.expired()) return;
             if (ec) {
+                gateway_error_code ignored;
+                socket->close(ignored);
                 m_clients.erase(socket);
                 return;
             }
@@ -232,7 +247,8 @@ void ControlSocket::readCommand(std::shared_ptr<TcpSocket> socket,
             std::string line;
             std::getline(is, line);
             handleCommand(line, *authenticated,
-                [this, socket, buffer, authenticated](std::string response) {
+                [this, run, socket, buffer, authenticated](std::string response) {
+                    if (run.expired()) return;
                     writeResponse(socket, buffer, authenticated, std::move(response));
                 });
         });
@@ -242,12 +258,17 @@ void ControlSocket::writeResponse(std::shared_ptr<TcpSocket> socket,
                                   std::shared_ptr<gateway_asio::streambuf> buffer,
                                   std::shared_ptr<bool> authenticated,
                                   std::string response) {
+    if (!m_started || !m_clients.contains(socket)) return;
     auto shared = std::make_shared<std::string>(std::move(response));
     shared->push_back('\n');
     gateway_asio::async_write(*socket, gateway_asio::buffer(*shared),
-        [this, socket, buffer, authenticated, shared](gateway_error_code const& ec,
+        [this, run = std::weak_ptr<int>(m_run), socket, buffer, authenticated, shared](
+            gateway_error_code const& ec,
                                                       std::size_t) {
+            if (run.expired()) return;
             if (ec) {
+                gateway_error_code ignored;
+                socket->close(ignored);
                 m_clients.erase(socket);
                 return;
             }
@@ -326,9 +347,9 @@ std::string ControlSocket::handleReconnect(std::vector<std::string> const& parts
     if (parts.size() != 2) return errorJson("usage: reconnect <transport>");
     auto const& id = parts[1];
     if (!m_gateway->hasTransport(id)) return errorJson("unknown transport");
-    m_gateway->reconnectTransport(id);
+    if (!m_gateway->reconnectTransport(id)) return errorJson("reconnect unsupported");
 
-    std::string out = "{\"ok\":true,\"transport\":";
+    std::string out = "{\"ok\":true,\"accepted\":true,\"transport\":";
     json::appendString(out, id);
     out += "}";
     return out;
@@ -394,7 +415,14 @@ std::string ControlSocket::statusJson() {
         return a.id < b.id;
     });
 
-    std::string out = "{\"transports\":[";
+    auto const& logger = m_gateway->logger();
+    std::string out = "{\"control_socket\":{\"active_connections\":"
+        + std::to_string(m_clients.size()) + ",\"max_connections\":"
+        + std::to_string(m_config.maxConnections) + ",\"rejected_connections\":"
+        + std::to_string(m_rejectedConnections) + "},\"logging\":{\"dropped\":"
+        + std::to_string(logger.droppedCount()) + ",\"audit_dropped\":"
+        + std::to_string(logger.droppedOperationCount()) + ",\"sink_failures\":"
+        + std::to_string(logger.sinkFailureCount()) + "},\"transports\":[";
     for (std::size_t i = 0; i < transports.size(); i++) {
         auto const& t = transports[i];
         if (i > 0) out.push_back(',');

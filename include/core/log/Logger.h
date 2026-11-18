@@ -6,6 +6,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "core/core_global.h"
 #include "core/dp/Value.h"
@@ -51,6 +52,9 @@ public:
     // ── emit (public, write-only, value types only) ────────────────────
     void log(LogRecord rec);            // system / diagnostic
     void logOperation(OperationRecord rec); // run / audit (category-axis gated)
+    // False means the enabled record could not be queued. Filtered records
+    // are intentionally suppressed and count as handled.
+    bool tryLogOperation(OperationRecord rec);
 
     void logf(LogLevel                         level,
               std::string                      category,
@@ -59,14 +63,23 @@ public:
               std::map<std::string, dp::Value> fields = {});
 
     // Block until every record queued so far has been handed to all sinks.
+    // Wait for writes already enqueued to be attempted. This does not certify
+    // sink success or storage durability.
     void flush();
     // Flush + stop the dispatch thread (idempotent; also run by ~Logger).
     void stop();
 
-    // System records below threshold dropped at the gate are not counted;
-    // this counts records dropped under queue overload (Trace/Debug only —
-    // Warn+ and all operation records are never dropped).
+    // Queue-overload counters. Ordinary records cannot use the portion of
+    // the queue reserved for audit records.
     std::uint64_t droppedCount() const;
+    std::uint64_t droppedOperationCount() const;
+    struct SinkFailure {
+        std::uint64_t id = 0;
+        std::uint64_t failures = 0;
+        std::string lastError;
+    };
+    std::uint64_t sinkFailureCount() const;
+    std::vector<SinkFailure> sinkFailures() const;
 
 private:
     class Impl;

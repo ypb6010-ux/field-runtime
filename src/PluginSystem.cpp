@@ -45,6 +45,11 @@ PortRegistry::PortRegistry(dp::DatapointRegistry& dps, bus::EventBus& bus)
 
 PortRegistry::~PortRegistry() { delete m_impl; }
 
+void PortRegistry::clearInputs() {
+    m_impl->sub.cancel();
+    m_impl->handlers.clear();
+}
+
 void PortRegistry::bindInErased(std::string const& dpId,
                                 std::function<void(dp::Value const&)> deliver) {
     m_impl->handlers.emplace(dpId, std::move(deliver));

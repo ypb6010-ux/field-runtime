@@ -4,6 +4,7 @@
 
 #include <expected>
 #include <functional>
+#include <stop_token>
 #include <string>
 #include <vector>
 
@@ -44,6 +45,11 @@ public:
     virtual std::vector<PeerSession> peerSessions() const { return {}; }
 
     virtual std::expected<void, std::string> connect()    = 0;
+    // Qt transports can wake an in-progress connection wait during shutdown.
+    virtual std::expected<void, std::string> connect(std::stop_token cancel) {
+        if (cancel.stop_requested()) return std::unexpected("connection cancelled");
+        return connect();
+    }
     virtual void                             disconnect() = 0;
 
     virtual sched::RequestScheduler& scheduler() = 0;

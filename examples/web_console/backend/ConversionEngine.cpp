@@ -294,7 +294,7 @@ void registerConversionControllers() {
     app().registerHandler("/api/v1/conversions",
         [db](HttpRequestPtr const&, std::function<void(HttpResponsePtr const&)>&& cb) {
             try { cb(ok(resultToArray(db()->execSqlSync("SELECT * FROM conversion_rules")))); }
-            catch (DrogonDbException const& e) { cb(fail(4000, e.base().what(), k500InternalServerError)); }
+            catch (DrogonDbException const& e) { cb(internalError(e.base().what())); }
         }, {Get});
 
     app().registerHandler(
@@ -334,7 +334,7 @@ void registerConversionControllers() {
                     s(*j, "trigger", "onChange"), (*j).get("period_ms", 0).asInt());
                 g_rulesRevision.fetch_add(1, std::memory_order_release);
                 cb(ok());
-            } catch (DrogonDbException const& e) { cb(fail(4000, e.base().what(), k500InternalServerError)); }
+            } catch (DrogonDbException const& e) { cb(internalError(e.base().what())); }
         }, {Post});
 
     app().registerHandler("/api/v1/conversions/{id}",
@@ -373,7 +373,7 @@ void registerConversionControllers() {
                 g_rulesRevision.fetch_add(1, std::memory_order_release);
                 cb(ok());
             } catch (DrogonDbException const& e) {
-                cb(fail(4000, e.base().what(), k500InternalServerError));
+                cb(internalError(e.base().what()));
             }
         }, {Put});
 
@@ -396,7 +396,7 @@ void registerConversionControllers() {
                 }
                 cb(ok());
             }
-            catch (DrogonDbException const& e) { cb(fail(4000, e.base().what(), k500InternalServerError)); }
+            catch (DrogonDbException const& e) { cb(internalError(e.base().what())); }
         }, {Delete});
 
     auto setEnabled = [db](std::string const& id, int en, std::function<void(HttpResponsePtr const&)>&& cb) {
@@ -410,7 +410,7 @@ void registerConversionControllers() {
             g_rulesRevision.fetch_add(1, std::memory_order_release);
             cb(ok());
         }
-        catch (DrogonDbException const& e) { cb(fail(4000, e.base().what(), k500InternalServerError)); }
+        catch (DrogonDbException const& e) { cb(internalError(e.base().what())); }
     };
     app().registerHandler("/api/v1/conversions/{id}/enable",
         [setEnabled](HttpRequestPtr const&, std::function<void(HttpResponsePtr const&)>&& cb, std::string id) {

@@ -3,23 +3,78 @@
 #include "Platform.h"
 
 #include "ControlControllers.h"
+#include "DbSupport.h"
 #include "Envelope.h"
 #include "RuntimeHost.h"
 
+#include <algorithm>
 #include <cstdint>
+#include <atomic>
 #include <functional>
 #include <memory>
+#include <map>
+#include <mutex>
+#include <chrono>
+#include <charconv>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include <drogon/drogon.h>
 #include <drogon/orm/Exception.h>
+#include <openssl/sha.h>
 
 using namespace drogon;
 using namespace drogon::orm;
 
 namespace wc {
 namespace {
+
+struct DraftConflict : std::invalid_argument { using std::invalid_argument::invalid_argument; };
+std::atomic_bool controlMutation{};
+using Mutation = std::shared_ptr<void>;
+
+Mutation takeControlMutation() {
+    if (controlMutation.exchange(true)) return {};
+    return {&controlMutation, [](void*) { controlMutation.store(false); }};
+}
+
+constexpr auto controlTables = {"drivers", "actors", "servers", "bridges",
+                                "devices", "routes", "targets", "policies"};
+
+std::string draftRevision(Json::Value const& draft) {
+    Json::StreamWriterBuilder writer;
+    writer["indentation"] = "";
+    auto const text = Json::writeString(writer, draft);
+    unsigned char hash[SHA256_DIGEST_LENGTH];
+    SHA256(reinterpret_cast<unsigned char const*>(text.data()), text.size(), hash);
+    constexpr char digits[] = "0123456789abcdef";
+    std::string out = "\"";
+    for (auto byte : hash) {
+        out += digits[byte >> 4];
+        out += digits[byte & 15];
+    }
+    return out + '"';
+}
+
+Json::Value withRevision(Json::Value draft) {
+    draft["revision"] = draftRevision(draft);
+    return draft;
+}
+
+using WriteKey = std::pair<std::string, std::string>;
+using Clock = std::chrono::steady_clock;
+struct WriteReceipt {
+    std::string signature;
+    std::optional<bool> success;
+    Clock::time_point expiry{};
+};
+std::mutex writeReceiptMutex;
+std::map<WriteKey, WriteReceipt> writeReceipts;
+
+HttpResponsePtr writeResult(bool success) {
+    return success ? ok() : fail(4001, "control write was not confirmed; verify device state");
+}
 
 Json::Value rows(Result const& result,
                  std::initializer_list<char const*> columns) {
@@ -39,13 +94,26 @@ std::string string(Json::Value const& value, char const* key) {
     return value[key].isString() ? value[key].asString() : std::string{};
 }
 
+template<class Int>
+Int number(Json::Value const& value, Int fallback) {
+    if (value.isIntegral()) {
+        if constexpr (std::is_same_v<Int, int>) return value.isInt() ? value.asInt() : fallback;
+        else return value.isInt64() ? value.asInt64() : fallback;
+    }
+    if (!value.isString()) return fallback;
+    auto const text = value.asString();
+    Int parsed{};
+    auto const [end, error] = std::from_chars(text.data(), text.data() + text.size(), parsed);
+    return error == std::errc{} && end == text.data() + text.size() ? parsed : fallback;
+}
+
 int integer(Json::Value const& value, char const* key, int fallback = 0) {
-    return value[key].isIntegral() ? value[key].asInt() : fallback;
+    return number(value[key], fallback);
 }
 
 bool boolean(Json::Value const& value, char const* key, bool fallback) {
     return value[key].isBool() ? value[key].asBool()
-         : value[key].isIntegral() ? value[key].asInt() != 0 : fallback;
+         : number(value[key], fallback ? 1 : 0) != 0;
 }
 
 Json::Value loadConfig(DbClientPtr const& db) {
@@ -58,10 +126,15 @@ Json::Value loadConfig(DbClientPtr const& db) {
         "FROM control_actors ORDER BY id"),
         {"id","channel","client_id","source_address","role","priority","enabled"});
     out["servers"] = rows(db->execSqlSync(
-        "SELECT id,name,listen_address,listen_port,max_clients,range_start,"
+        "SELECT id,name,listen_address,listen_port,max_clients,slave_id,range_start,"
         "range_count,enabled FROM modbus_servers ORDER BY id"),
-        {"id","name","listen_address","listen_port","max_clients",
+        {"id","name","listen_address","listen_port","max_clients","slave_id",
          "range_start","range_count","enabled"});
+    for (auto& server : out["servers"]) {
+        for (auto key : {"listen_port", "max_clients", "slave_id", "range_start", "range_count"})
+            server[key] = std::stoi(server[key].asString());
+        server["enabled"] = server["enabled"].asString() == "1";
+    }
     out["bridges"] = rows(db->execSqlSync(
         "SELECT id,server_id,plc_transport_id,offset,write_start,write_count,"
         "mirror_start,mirror_count,mirror_policy,mirror_period_ms "
@@ -95,15 +168,12 @@ Json::Value loadConfig(DbClientPtr const& db) {
 }
 
 void replaceConfig(DbClientPtr const& db, Json::Value const& root) {
-    for (auto const* key : {"drivers","actors","servers","bridges","devices",
-                            "routes","targets","policies"}) {
-        if (!root[key].isArray()) throw std::runtime_error(std::string(key) + " must be an array");
+    for (auto const* key : controlTables) {
+        if (!root[key].isArray()) throw std::invalid_argument(std::string(key) + " must be an array");
     }
     if (!root["mqtt"].isObject()) {
-        throw std::runtime_error("mqtt must be an object");
+        throw std::invalid_argument("mqtt must be an object");
     }
-    db->execSqlSync("BEGIN IMMEDIATE");
-    try {
         db->execSqlSync("DELETE FROM control_policies");
         db->execSqlSync("DELETE FROM control_targets");
         db->execSqlSync("DELETE FROM device_routes");
@@ -123,9 +193,13 @@ void replaceConfig(DbClientPtr const& db, Json::Value const& root) {
                 boolean(item,"enabled",true));
         }
         for (auto const& item : root["servers"]) {
-            db->execSqlSync("INSERT INTO modbus_servers(id,name,listen_address,listen_port,max_clients,range_start,range_count,enabled) VALUES($1,$2,$3,$4,$5,$6,$7,$8)",
+            auto const& unit = item["slave_id"];
+            if (!unit.isNull() && (!unit.isInt() || unit.asInt() < 0 || unit.asInt() > 255))
+                throw std::invalid_argument("Modbus Server slave_id must be an integer in 0..255");
+            db->execSqlSync("INSERT INTO modbus_servers(id,name,listen_address,listen_port,max_clients,slave_id,range_start,range_count,enabled) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)",
                 string(item,"id"), string(item,"name"), string(item,"listen_address"),
                 integer(item,"listen_port",502), integer(item,"max_clients",4),
+                integer(item,"slave_id",1),
                 integer(item,"range_start"), integer(item,"range_count",1),
                 boolean(item,"enabled",true));
         }
@@ -152,7 +226,7 @@ void replaceConfig(DbClientPtr const& db, Json::Value const& root) {
                 string(item,"id"), string(item,"device_id"), string(item,"route_id"),
                 string(item,"protocol"), string(item,"endpoint"), string(item,"resource"),
                 string(item,"selector"), integer(item,"offset"), integer(item,"width",1),
-                item["mask"].isIntegral() ? item["mask"].asInt64() : std::int64_t(-1));
+                number(item["mask"], std::int64_t(-1)));
         }
         for (auto const& item : root["policies"]) {
             db->execSqlSync("INSERT INTO control_policies(id,target_id,mode,lease_ms,min_priority) VALUES($1,$2,$3,$4,$5)",
@@ -165,34 +239,66 @@ void replaceConfig(DbClientPtr const& db, Json::Value const& root) {
             "INSERT INTO settings(key,value_json) VALUES('northbound_mqtt',$1) "
             "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
             Json::writeString(writer, root["mqtt"]));
-        db->execSqlSync("COMMIT");
-    } catch (...) {
-        try { db->execSqlSync("ROLLBACK"); } catch (...) {}
-        throw;
-    }
 }
 
 } // namespace
 
+std::shared_ptr<void> acquireControlConfigMutation() { return takeControlMutation(); }
+
 void registerControlControllers(RuntimeHost& runtime) {
     app().registerHandler("/api/v1/control/config",
         [](HttpRequestPtr const&, std::function<void(HttpResponsePtr const&)>&& cb) {
-            try { cb(ok(loadConfig(app().getDbClient()))); }
-            catch (std::exception const& e) { cb(fail(4000, e.what(), k500InternalServerError)); }
+            try { cb(ok(withRevision(withDbTransaction(app().getDbClient(), loadConfig)))); }
+            catch (std::exception const& e) { cb(internalError(e.what())); }
         }, {Get});
 
     app().registerHandler("/api/v1/control/config",
         [](HttpRequestPtr const& req, std::function<void(HttpResponsePtr const&)>&& cb) {
             auto body = req->getJsonObject();
             if (!body || !body->isObject()) { cb(fail(1001, "JSON object required")); return; }
-            try { replaceConfig(app().getDbClient(), *body); cb(ok(loadConfig(app().getDbClient()))); }
-            catch (std::exception const& e) { cb(fail(1001, e.what(), k400BadRequest)); }
+            auto const revision = req->getHeader("if-match");
+            if (revision.empty()) { cb(fail(1003, "load the control draft before saving", k428PreconditionRequired)); return; }
+            auto guard = takeControlMutation();
+            if (!guard) { cb(fail(1003, "another control update is in progress", k409Conflict)); return; }
+            try {
+                auto saved = withDbTransaction(app().getDbClient(), [&](DbClientPtr const& tx) {
+                    auto const before = loadConfig(tx);
+                    if (draftRevision(before) != revision)
+                        throw DraftConflict("control draft changed; reload before saving");
+                    bool const hadRows = std::any_of(controlTables.begin(), controlTables.end(),
+                        [&](auto key) { return !before[key].empty(); });
+                    bool const clearsRows = std::all_of(controlTables.begin(), controlTables.end(),
+                        [&](auto key) { return (*body)[key].isArray() && (*body)[key].empty(); });
+                    if (hadRows && clearsRows && !boolean(*body, "confirm_clear", false))
+                        throw DraftConflict("clearing the entire control draft requires confirmation");
+                    replaceConfig(tx, *body);
+                    return loadConfig(tx);
+                });
+                cb(ok(withRevision(std::move(saved))));
+            } catch (DraftConflict const& e) { cb(fail(1003, e.what(), k409Conflict)); }
+              catch (DrogonDbException const& e) { cb(internalError(e.base().what())); }
+              catch (std::invalid_argument const& e) { cb(fail(1001, e.what())); }
+              catch (std::exception const& e) { cb(internalError(e.what())); }
         }, {Put});
 
     app().registerHandler("/api/v1/control/runtime",
         [&runtime](HttpRequestPtr const&, std::function<void(HttpResponsePtr const&)>&& cb) {
             Json::Value out;
             out["running"] = runtime.running();
+            auto const logging = runtime.loggingHealth();
+            out["logging"]["dropped"] = Json::UInt64(logging.dropped);
+            out["logging"]["audit_dropped"] = Json::UInt64(logging.auditDropped);
+            out["logging"]["sink_failures"] = Json::UInt64(logging.sinkFailures);
+            out["transports"] = Json::Value(Json::arrayValue);
+            for (auto const& transport : runtime.transports()) {
+                Json::Value value;
+                value["id"] = transport.id;
+                value["kind"] = transport.kind;
+                value["state"] = transport.state;
+                value["reconnect_supported"] = transport.kind == "modbus_tcp_client"
+                    || transport.kind == "modbus_rtu";
+                out["transports"].append(std::move(value));
+            }
             out["drivers"] = Json::Value(Json::arrayValue);
             for (auto const& driver : runtime.drivers()) {
                 Json::Value value; value["id"] = driver.id; value["library"] = driver.library;
@@ -222,6 +328,22 @@ void registerControlControllers(RuntimeHost& runtime) {
             cb(ok(out));
         }, {Get});
 
+    app().registerHandler("/api/v1/control/transports/reconnect",
+        [&runtime](HttpRequestPtr const& req, std::function<void(HttpResponsePtr const&)>&& cb) {
+            auto body = req->getJsonObject();
+            auto const id = body && body->isObject()
+                ? string(*body, "transport_id") : std::string{};
+            if (id.empty()) { cb(fail(1001, "transport_id is required")); return; }
+            runtime.requestReconnect(id, [cb = std::move(cb)](bool accepted, std::string error) {
+                if (!accepted) { cb(fail(4001, error)); return; }
+                Json::Value result;
+                result["accepted"] = true;
+                auto response = ok(std::move(result));
+                response->setStatusCode(k202Accepted);
+                cb(response);
+            });
+        }, {Post});
+
     app().registerHandler("/api/v1/control/routes/activate",
         [&runtime](HttpRequestPtr const& req, std::function<void(HttpResponsePtr const&)>&& cb) {
             auto body = req->getJsonObject();
@@ -234,62 +356,71 @@ void registerControlControllers(RuntimeHost& runtime) {
             }
             try {
             auto database = app().getDbClient();
-            auto route = database->execSqlSync(
+            auto guard = takeControlMutation();
+            if (!guard) { cb(fail(1003, "another control update is in progress", k409Conflict)); return; }
+            auto previousId = withDbTransaction(database, [&](DbClientPtr const& tx) {
+            auto route = tx->execSqlSync(
                 "SELECT id FROM device_routes WHERE id=$1 AND device_id=$2 "
                 "AND writable=1", routeId, deviceId);
             if (route.empty()) {
-                cb(fail(1001, "writable route does not belong to device"));
-                return;
+                throw std::invalid_argument("writable route does not belong to device");
             }
-            auto previous = database->execSqlSync(
+            auto previous = tx->execSqlSync(
                 "SELECT id FROM device_routes WHERE device_id=$1 AND active=1",
                 deviceId);
             auto const previousId = previous.empty()
                 ? std::string{} : previous[0]["id"].as<std::string>();
-            database->execSqlSync("BEGIN IMMEDIATE");
-            try {
-                database->execSqlSync(
+                tx->execSqlSync(
                     "UPDATE device_routes SET active=0 WHERE device_id=$1",
                     deviceId);
-                database->execSqlSync(
+                tx->execSqlSync(
                     "UPDATE device_routes SET active=1 WHERE id=$1", routeId);
-                database->execSqlSync("COMMIT");
-            } catch (...) {
-                try { database->execSqlSync("ROLLBACK"); } catch (...) {}
-                throw;
-            }
+                return previousId;
+            });
             auto completion = std::make_shared<std::function<void(HttpResponsePtr const&)>>(std::move(cb));
             runtime.activateRoute(deviceId, routeId,
-                [database, completion, deviceId, previousId](
+                [database, completion, deviceId, routeId, previousId, guard](
                     bool success, std::string error) {
+                    app().getLoop()->queueInLoop([database, completion, deviceId, routeId, previousId,
+                                                  guard, success, error = std::move(error)]() mutable {
                     if (!success) {
                         try {
-                            database->execSqlSync("BEGIN IMMEDIATE");
-                            database->execSqlSync(
-                                "UPDATE device_routes SET active=0 WHERE device_id=$1",
-                                deviceId);
-                            if (!previousId.empty()) {
-                                database->execSqlSync(
+                            withDbTransaction(database, [&](DbClientPtr const& tx) {
+                                auto const changed = tx->execSqlSync(
+                                    "UPDATE device_routes SET active=0 WHERE device_id=$1 AND id=$2 AND active=1",
+                                    deviceId, routeId);
+                                if (changed.affectedRows() && !previousId.empty()) {
+                                    tx->execSqlSync(
                                     "UPDATE device_routes SET active=1 WHERE id=$1",
                                     previousId);
-                            }
-                            database->execSqlSync("COMMIT");
-                        } catch (...) {
-                            try { database->execSqlSync("ROLLBACK"); } catch (...) {}
-                            error += "; failed to restore persisted route";
+                                }
+                            });
+                        } catch (std::exception const& exception) {
+                            (*completion)(internalError(exception.what()));
+                            return;
                         }
                     }
                     (*completion)(success ? ok() : fail(4001, error.empty() ? "route activation failed" : error));
+                    });
                 });
-            } catch (std::exception const& e) {
-                cb(fail(4000, e.what(), k500InternalServerError));
-            }
+            } catch (DrogonDbException const& e) { cb(internalError(e.base().what())); }
+              catch (std::invalid_argument const& e) { cb(fail(1001, e.what())); }
+              catch (std::exception const& e) { cb(internalError(e.what())); }
         }, {Post});
 
     app().registerHandler("/api/v1/control/write",
         [&runtime](HttpRequestPtr const& req, std::function<void(HttpResponsePtr const&)>&& cb) {
             auto body = req->getJsonObject();
-            if (!body || !(*body)["payload"].isArray()) { cb(fail(1001, "target_id and payload[] are required")); return; }
+            if (!body || !(*body)["payload"].isArray() || (*body)["payload"].empty()
+                || (*body)["payload"].size() > 65536) {
+                cb(fail(1001, "request_id, target_id and nonempty payload[] are required")); return;
+            }
+            auto const id = string(*body, "request_id");
+            auto const target = string(*body, "target_id");
+            if (id.empty() || id.size() > 64 || target.empty() || target.size() > 128
+                || id.find_first_not_of("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_-") != std::string::npos) {
+                cb(fail(1001, "invalid request_id or target_id")); return;
+            }
             std::vector<std::uint8_t> payload;
             for (auto const& value : (*body)["payload"]) {
                 if (!value.isIntegral() || value.asInt64() < 0 || value.asInt64() > 255) {
@@ -298,10 +429,46 @@ void registerControlControllers(RuntimeHost& runtime) {
                 payload.push_back(static_cast<std::uint8_t>(value.asUInt()));
             }
             auto actor = req->attributes()->get<std::string>("auth_username");
+            WriteKey const key{actor, id};
+            Json::Value command;
+            command["payload"] = (*body)["payload"];
+            command["target_id"] = target;
+            auto const signature = draftRevision(command);
+            {
+                std::lock_guard lock(writeReceiptMutex);
+                auto const now = Clock::now();
+                auto old = writeReceipts.find(key);
+                if (old != writeReceipts.end() && old->second.success && old->second.expiry <= now) {
+                    writeReceipts.erase(old);
+                    old = writeReceipts.end();
+                }
+                if (old != writeReceipts.end()) {
+                    if (old->second.signature != signature) cb(fail(1003, "request_id belongs to different data", k409Conflict));
+                    else if (!old->second.success) cb(fail(1003, "control request is still in progress", k409Conflict));
+                    else cb(writeResult(*old->second.success));
+                    return;
+                }
+                if (writeReceipts.size() >= 4096)
+                    std::erase_if(writeReceipts, [now](auto const& entry) {
+                        return entry.second.success && entry.second.expiry <= now;
+                    });
+                if (writeReceipts.size() >= 4096) {
+                    cb(fail(1003, "control request capacity reached", k503ServiceUnavailable)); return;
+                }
+                writeReceipts.emplace(key, WriteReceipt{signature, {}, {}});
+            }
             auto completion = std::make_shared<std::function<void(HttpResponsePtr const&)>>(std::move(cb));
-            runtime.writeControl(actor, string(*body,"target_id"), std::move(payload),
-                [completion](bool success, std::string error) {
-                    (*completion)(success ? ok() : fail(4001, error.empty() ? "write failed" : error));
+            runtime.writeControl(actor, target, std::move(payload),
+                [completion, key](bool success, std::string error) {
+                    {
+                        std::lock_guard lock(writeReceiptMutex);
+                        auto& receipt = writeReceipts.at(key);
+                        if (receipt.success) return;
+                        receipt.success = success;
+                        receipt.expiry = Clock::now() + std::chrono::minutes(2);
+                    }
+                    if (!success) LOG_WARN << "control write not confirmed: " << error;
+                    (*completion)(writeResult(success));
                 });
         }, {Post});
 }

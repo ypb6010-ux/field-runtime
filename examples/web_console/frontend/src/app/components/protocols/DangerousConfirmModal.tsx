@@ -17,6 +17,7 @@ export function DangerousConfirmModal({
   title,
   description,
   confirmText = "确认",
+  busy = false,
   onConfirm,
 }: {
   open: boolean;
@@ -24,6 +25,7 @@ export function DangerousConfirmModal({
   title: string;
   description: ReactNode;
   confirmText?: string;
+  busy?: boolean;
   onConfirm: () => void;
 }) {
   return (
@@ -38,6 +40,7 @@ export function DangerousConfirmModal({
         <AlertDialogFooter>
           <AlertDialogCancel>取消</AlertDialogCancel>
           <AlertDialogAction
+            disabled={busy}
             onClick={onConfirm}
             className="bg-destructive text-white hover:bg-destructive/90"
           >

@@ -24,6 +24,8 @@ class CORE_EXPORT PortRegistry {
 public:
     PortRegistry(dp::DatapointRegistry& dps, bus::EventBus& bus);
     ~PortRegistry();
+    // Release DLL-owned callback objects before unloading the plugins.
+    void clearInputs();
 
     CORE_DISABLE_COPY_MOVE(PortRegistry)
 

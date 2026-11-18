@@ -33,6 +33,7 @@
 #include "core/sched/SerialScheduler.h"
 
 #include "QtThreadInvoke.h"
+#include "QtConnectionState.h"
 #include "TransportStatusTracker.h"
 
 namespace core::transport {
@@ -95,6 +96,7 @@ public:
             setLastError(message);
             state.store(ConnectionState::Error, std::memory_order_release);
             statusTracker.update(ConnectionState::Error, message);
+            state.markReported();
             thread->start();   // keep the worker thread alive for symmetry
             return;
         }
@@ -112,6 +114,7 @@ public:
             statusTracker.update(
                 effective,
                 effective == ConnectionState::Error ? error : std::string{});
+            state.markReported();
             if (!busPtr) return;
             if (effective == ConnectionState::Connected
                 && prev != ConnectionState::Connected) {
@@ -131,6 +134,7 @@ public:
             setLastError(message);
             state.store(ConnectionState::Error, std::memory_order_release);
             statusTracker.update(ConnectionState::Error, message);
+            state.markReported();
         });
         {
             auto* cl = client;
@@ -175,7 +179,7 @@ public:
     std::unique_ptr<sched::RequestScheduler>           scheduler;
     QThread*                                           thread = nullptr;
     QOpcUaClient*                                      client = nullptr;
-    std::atomic<ConnectionState>                       state{ConnectionState::Disconnected};
+    detail::QtConnectionState                         state;
     mutable std::mutex                                 errorMutex;
     std::string                                        lastError;
 };
@@ -196,6 +200,11 @@ sched::RequestScheduler& OpcUaClientTransport::scheduler() { return *m_impl->sch
 
 std::expected<void, std::string>
 OpcUaClientTransport::connect() {
+    return connect(std::stop_token{});
+}
+
+std::expected<void, std::string>
+OpcUaClientTransport::connect(std::stop_token cancel) {
     if (!m_impl->client) {
         auto const error = m_impl->getLastError();
         return std::unexpected(error.empty()
@@ -206,12 +215,23 @@ OpcUaClientTransport::connect() {
         return std::unexpected(
             std::string("connect() cannot block the OPC UA worker thread"));
     }
+    std::unique_lock attempt(m_impl->state.attemptMutex, std::try_to_lock);
+    if (!attempt) return std::unexpected("connection already in progress");
+    if (cancel.stop_requested()) return std::unexpected("connection cancelled");
     if (state() == ConnectionState::Connected) return {};
-    m_impl->setLastError({});
-    m_impl->state.store(ConnectionState::Connecting,
-                        std::memory_order_release);
-    m_impl->statusTracker.update(ConnectionState::Connecting);
-    detail::invokeBlocking(m_impl->client, [this] {
+
+    auto const deadline = detail::QtConnectionState::Clock::now()
+                        + std::chrono::milliseconds(m_impl->cfg.connectTimeoutMs);
+    auto const pending = std::make_shared<std::atomic_bool>(true);
+    auto const started = std::make_shared<std::atomic_bool>(false);
+    if (!detail::invokeQueued(m_impl->client, [this, pending, started, cancel, deadline] {
+        if (!pending->load(std::memory_order_acquire) || cancel.stop_requested()
+            || detail::QtConnectionState::Clock::now() >= deadline) return;
+        m_impl->setLastError({});
+        m_impl->state.store(ConnectionState::Connecting, std::memory_order_release);
+        m_impl->statusTracker.update(ConnectionState::Connecting);
+        m_impl->state.markReported();
+        started->store(true, std::memory_order_release);
         QOpcUaEndpointDescription ep;
         ep.setEndpointUrl(qs(m_impl->cfg.endpointUrl));
         if (!m_impl->cfg.username.empty()) {
@@ -220,23 +240,39 @@ OpcUaClientTransport::connect() {
             m_impl->client->setAuthenticationInformation(auth);
         }
         m_impl->client->connectToEndpoint(ep);
-    });
-
-    auto const deadline = std::chrono::steady_clock::now()
-                        + std::chrono::milliseconds(m_impl->cfg.connectTimeoutMs);
-    while (std::chrono::steady_clock::now() < deadline) {
-        auto s = state();
-        if (s == ConnectionState::Connected) return {};
-        if (s == ConnectionState::Error)
-            return std::unexpected(m_impl->getLastError());
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    })) {
+        auto const message = "connection dispatch failed";
+        m_impl->state.store(ConnectionState::Error, std::memory_order_release);
+        m_impl->statusTracker.update(ConnectionState::Error, message);
+        m_impl->state.markReported();
+        return std::unexpected(message);
     }
-    auto const error = m_impl->getLastError();
-    auto const message =
-        error.empty() ? std::string("OPC UA connect timeout") : error;
-    m_impl->state.store(ConnectionState::Error, std::memory_order_release);
-    m_impl->statusTracker.update(ConnectionState::Error, message);
-    return std::unexpected(message);
+
+    auto const observed = m_impl->state.waitUntil(cancel, deadline, [started](ConnectionState state) {
+        return started->load(std::memory_order_acquire) && detail::connectFinished(state);
+    });
+    pending->store(false, std::memory_order_release);
+    if (cancel.stop_requested()) {
+        detail::invokeQueued(m_impl->client, [this] { disconnect(); });
+        return std::unexpected("connection cancelled");
+    }
+    if (!observed) {
+        // Cancel the underlying attempt on its owning thread before a later
+        // connect/auto-reconnect can start. No waiter or stack data is captured.
+        detail::invokeQueued(m_impl->client, [this] {
+            m_impl->client->disconnectFromEndpoint();
+            auto const message = "connection timed out";
+            m_impl->setLastError(message);
+            m_impl->state.store(ConnectionState::Error, std::memory_order_release);
+            m_impl->statusTracker.update(ConnectionState::Error, message);
+            m_impl->state.markReported();
+        });
+    }
+    if (observed == ConnectionState::Connected) return {};
+    if (!observed) return std::unexpected("connection timed out");
+    auto message = m_impl->getLastError();
+    if (message.empty()) message = "OPC UA connect failed";
+    return std::unexpected(std::move(message));
 }
 
 void OpcUaClientTransport::disconnect() {
@@ -249,6 +285,7 @@ void OpcUaClientTransport::disconnect() {
     m_impl->state.store(ConnectionState::Disconnected,
                         std::memory_order_release);
     m_impl->statusTracker.update(ConnectionState::Disconnected);
+    m_impl->state.markReported();
 }
 
 // Read each address as a separate OPC UA node read. For high-throughput
@@ -272,7 +309,8 @@ ReadResult OpcUaClientTransport::read(ReadRequest const& req) {
     for (int i = 0; i < req.count; ++i) {
         QString const nodeId = qs(m_impl->cfg.nodeIdTemplate).arg(req.startAddress + i);
         auto pending = std::make_shared<PendingNodeRead>();
-        detail::invokeBlocking(m_impl->client, [this, nodeId, pending] {
+        QDeadlineTimer const deadline(m_impl->cfg.requestTimeoutMs, Qt::PreciseTimer);
+        if (!detail::invokeBefore(m_impl->client, deadline, [this, nodeId, pending] {
             auto* node = m_impl->client->node(nodeId);
             if (!node) {
                 pending->done.release();
@@ -292,9 +330,7 @@ ReadResult OpcUaClientTransport::read(ReadRequest const& req) {
                 node->deleteLater();
                 pending->done.release();
             }
-        });
-        if (!pending->done.tryAcquire(
-                1, m_impl->cfg.requestTimeoutMs)) {
+        }) || !pending->done.tryAcquire(1, deadline)) {
             result.errorMessage = QStringLiteral("OPC UA read timeout @ %1").arg(nodeId).toStdString();
             return result;
         }
@@ -325,8 +361,8 @@ WriteResult OpcUaClientTransport::writeBatch(WriteBatch const& batch) {
         QString const nodeId = qs(m_impl->cfg.nodeIdTemplate).arg(batch.startAddress + i);
         QVariant const v = batch.values.at(i);
         auto pending = std::make_shared<PendingNodeWrite>();
-        detail::invokeBlocking(
-            m_impl->client, [this, nodeId, v, pending] {
+        QDeadlineTimer const deadline(m_impl->cfg.requestTimeoutMs, Qt::PreciseTimer);
+        if (!detail::invokeBefore(m_impl->client, deadline, [this, nodeId, v, pending] {
             auto* node = m_impl->client->node(nodeId);
             if (!node) {
                 pending->done.release();
@@ -344,9 +380,7 @@ WriteResult OpcUaClientTransport::writeBatch(WriteBatch const& batch) {
                 node->deleteLater();
                 pending->done.release();
             }
-        });
-        if (!pending->done.tryAcquire(
-                1, m_impl->cfg.requestTimeoutMs)) {
+        }) || !pending->done.tryAcquire(1, deadline)) {
             result.errorMessage = QStringLiteral("OPC UA write timeout @ %1").arg(nodeId).toStdString();
             return result;
         }
@@ -361,7 +395,7 @@ WriteResult OpcUaClientTransport::writeBatch(WriteBatch const& batch) {
 
 // --- Async I/O ------------------------------------------------------------
 // OPC UA maps one ReadRequest to N node reads. The sync path walks them with a
-// BlockingQueued hop + semaphore per node; the async path chains them on the
+// bounded queued hop + semaphore per node; the async path chains them on the
 // client thread: read node[i] -> on attributeRead append + i++ -> read node[i+1]
 // -> deliver when i == count. A single overall safety timeout bounds a stuck
 // node so it cannot wedge the poll module forever; `completed` makes the timeout
@@ -568,6 +602,12 @@ TransportStatus       OpcUaClientTransport::status() const {
 sched::RequestScheduler& OpcUaClientTransport::scheduler() { return *m_impl->scheduler; }
 
 std::expected<void, std::string> OpcUaClientTransport::connect() {
+    return connect(std::stop_token{});
+}
+
+std::expected<void, std::string>
+OpcUaClientTransport::connect(std::stop_token cancel) {
+    if (cancel.stop_requested()) return std::unexpected("connection cancelled");
     auto const message =
         std::string("OpcUaClientTransport disabled (CORE_BUILD_OPCUA=OFF)");
     m_impl->state.store(ConnectionState::Error, std::memory_order_release);

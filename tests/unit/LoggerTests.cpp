@@ -3,8 +3,11 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <atomic>
+#include <chrono>
+#include <future>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <vector>
 
 #include "core/dp/TimeQt.h"
@@ -44,6 +47,72 @@ private:
 };
 
 } // namespace
+
+TEST_CASE("Logger reserves audit slots and stays responsive with a stalled sink",
+          "[logger][overload]") {
+    using namespace std::chrono_literals;
+    class SlowSink : public ILogSink {
+    public:
+        explicit SlowSink(Logger& logger) : owner(logger) {}
+        void write(LogRecord const&) override {
+            if (entered.exchange(true)) return;
+            owner.flush();
+            owner.stop();
+            ready.set_value();
+            (void)release.get_future().wait_for(5s);
+        }
+        void write(OperationRecord const&) override {}
+        Logger& owner;
+        std::atomic_bool entered{false};
+        std::promise<void> ready;
+        std::promise<void> release;
+    };
+
+    Logger logger(4);
+    auto sink = std::make_shared<SlowSink>(logger);
+    auto ready = sink->ready.get_future();
+    logger.addSink(sink);
+    logger.logf(LogLevel::Info, "system", "test", "first batch");
+    REQUIRE(ready.wait_for(2s) == std::future_status::ready);
+    auto producer = std::async(std::launch::async, [&] {
+        logger.logf(LogLevel::Info, "system", "test", "queued");
+        logger.logf(LogLevel::Info, "system", "test", "queued");
+        logger.logf(LogLevel::Info, "system", "test", "overloaded");
+        logger.logf(LogLevel::Warn, "system", "test", "reserved");
+        auto const accepted = logger.tryLogOperation(OperationRecord{});
+        auto const refused = !logger.tryLogOperation(OperationRecord{});
+        return accepted && refused;
+    });
+    auto const result = producer.wait_for(1s);
+    sink->release.set_value();
+    REQUIRE(result == std::future_status::ready);
+    REQUIRE(producer.get());
+    logger.flush();
+    REQUIRE(logger.droppedCount() == 2);
+    REQUIRE(logger.droppedOperationCount() == 1);
+}
+
+TEST_CASE("Logger exposes sink failures without stopping delivery to other sinks", "[logger]") {
+    class BrokenSink : public ILogSink {
+    public:
+        void write(LogRecord const&) override { throw std::runtime_error("write failed"); }
+        void write(OperationRecord const&) override {}
+        void flush() override { throw std::runtime_error("flush failed"); }
+    };
+    Logger logger;
+    logger.addSink(std::make_shared<BrokenSink>());
+    auto recorder = std::make_shared<RecordingSink>();
+    logger.addSink(recorder);
+    logger.logf(LogLevel::Warn, "test", "test", "kept");
+    logger.flush();
+    REQUIRE(recorder->system().size() == 1);
+    REQUIRE(logger.sinkFailureCount() == 1);
+    logger.stop();
+    REQUIRE(logger.sinkFailureCount() == 2);
+    auto const failures = logger.sinkFailures();
+    REQUIRE(failures.size() == 1);
+    REQUIRE(failures.front().lastError == "flush failed");
+}
 
 TEST_CASE("Logger delivers system records to sinks", "[logger]") {
     Logger logger;

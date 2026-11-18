@@ -2,10 +2,8 @@
 // SPDX-License-Identifier: MPL-2.0
 #include <catch2/catch_test_macros.hpp>
 
-#include <QDir>
-#include <QFile>
 #include <QString>
-#include <QTemporaryDir>
+#include <QTemporaryFile>
 
 #include <string>
 
@@ -87,23 +85,69 @@ TEST_CASE("LuaCodec.fromFile reports a missing script", "[codec][lua]") {
     REQUIRE_FALSE(err.empty());
 }
 
+TEST_CASE("LuaCodec bounds initialization and each codec invocation",
+          "[codec][lua][budget]") {
+    QTemporaryFile script;
+    REQUIRE(script.open());
+    script.write("local x = 0; for i = 1, 1000000 do x = x + i end");
+    REQUIRE(script.flush());
+    std::string error;
+    auto rejected = LuaCodec::fromFile("init", script.fileName().toStdString(), {}, &error);
+    if (error.find("disabled") != std::string::npos) SKIP(error);
+    REQUIRE_FALSE(rejected);
+    REQUIRE(error.find("execution budget exceeded") != std::string::npos);
+
+    REQUIRE(script.resize(0));
+    REQUIRE(script.seek(0));
+    script.write(R"lua(
+local function expensive()
+    local x = 0
+    for i = 1, 1000000 do x = x + i end
+    return x
+end
+return {
+    decode = function(raw)
+        if raw[1] == 1 then return expensive() end
+        if raw[1] == 2 then return string.rep("x", 10 * 1024 * 1024) end
+        return 7
+    end,
+    encode = function(v)
+        if v == 1 then return {expensive()} end
+        if v == 2 then
+            local a = {}
+            for i = 1, 4097 do a[i] = i end
+            return a
+        end
+        return {7}
+    end
+}
+)lua");
+    REQUIRE(script.flush());
+    auto codec = LuaCodec::fromFile("runtime", script.fileName().toStdString(), {}, &error);
+    INFO(error);
+    REQUIRE(codec);
+    PortRef ref;
+    REQUIRE(core::dp::isNull(codec->decode({1}, ref)));
+    REQUIRE(core::dp::isNull(codec->decode({2}, ref)));
+    REQUIRE(codec->decode({0}, ref) == core::dp::Value{std::int64_t{7}});
+    REQUIRE(codec->encode(std::int64_t{1}, ref).empty());
+    REQUIRE(codec->encode(std::int64_t{2}, ref).empty());
+    REQUIRE(codec->encode(std::int64_t{0}, ref) == core::RegisterWords{7});
+}
+
 TEST_CASE("LuaCodec passes the config arg to the script as ctx.arg",
           "[codec][lua]") {
-    QTemporaryDir dir;
-    REQUIRE(dir.isValid());
-    QString const path = dir.filePath(QStringLiteral("echo_arg.lua"));
-    {
-        QFile f(path);
-        REQUIRE(f.open(QIODevice::WriteOnly));
-        // Decode ignores the registers and just returns the selector — so two
-        // codecs sharing one script, with different args, produce different values.
-        f.write("return { decode = function(raw, ctx) return ctx.arg end,"
-                "          encode = function(v, ctx) return {} end }");
-    }
+    QTemporaryFile script;
+    REQUIRE(script.open());
+    // Two codecs using the same script can return different selectors.
+    script.write("return { decode = function(raw, ctx) return ctx.arg end,"
+                 "          encode = function(v, ctx) return {} end }");
+    REQUIRE(script.flush());
+    auto const path = script.fileName().toStdString();
 
     std::string err;
-    auto hi = LuaCodec::fromFile("c1", path.toStdString(), "high", &err);
-    auto lo = LuaCodec::fromFile("c2", path.toStdString(), "low",  &err);
+    auto hi = LuaCodec::fromFile("c1", path, "high", &err);
+    auto lo = LuaCodec::fromFile("c2", path, "low",  &err);
     if (!hi) SKIP("Lua disabled: " + err);
 
     PortRef ref;

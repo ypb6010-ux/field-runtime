@@ -79,6 +79,7 @@ private:
     gateway_asio::io_context* m_io = nullptr;
     bus::EventBus* m_bus = nullptr;
     std::unique_ptr<gateway_asio::ip::tcp::acceptor> m_acceptor;
+    std::shared_ptr<int> m_run;
     std::set<std::shared_ptr<TcpSocket>,
              std::owner_less<std::shared_ptr<TcpSocket>>> m_clients;
     std::map<std::shared_ptr<TcpSocket>, std::string,

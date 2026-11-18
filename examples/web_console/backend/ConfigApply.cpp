@@ -4,6 +4,8 @@
 
 #include "ConfigApply.h"
 #include "Envelope.h"
+#include "DbSupport.h"
+#include "ControlControllers.h"
 #include "RuntimeHost.h"
 
 #include <filesystem>
@@ -186,7 +188,7 @@ std::string buildRuntimeToml(DbClientPtr const& db) {
         }
     }
 
-    for (auto const& r : db->execSqlSync("SELECT id,kind,params_json FROM codecs")) {
+    for (auto const& r : db->execSqlSync("SELECT id,kind,params_json FROM codecs ORDER BY id")) {
         auto const id = r["id"].as<std::string>();
         auto const kind = r["kind"].as<std::string>();
         if (kind != "enum_u16") continue;
@@ -211,7 +213,7 @@ std::string buildRuntimeToml(DbClientPtr const& db) {
 
     for (auto const& r : db->execSqlSync(
              "SELECT id,kind,params_json,scheduler_json "
-             "FROM transports WHERE enabled=1")) {
+             "FROM transports WHERE enabled=1 ORDER BY id")) {
         auto const id = r["id"].as<std::string>();
         auto const kind = r["kind"].as<std::string>();
         auto p = parseObject(
@@ -261,7 +263,7 @@ std::string buildRuntimeToml(DbClientPtr const& db) {
           << "max_inflight = "
           << scheduler.get(
                  "max_inflight",
-                 schedulerKind == "credit" ? 4 : 1).asInt() << "\n"
+                 kind != "modbus_tcp_client" && schedulerKind == "credit" ? 4 : 1).asInt() << "\n"
           << "max_queue_depth = "
           << scheduler.get("max_queue_depth", 256).asInt() << "\n"
           << "inter_request_gap_ms = "
@@ -271,7 +273,7 @@ std::string buildRuntimeToml(DbClientPtr const& db) {
     }
 
     for (auto const& r : db->execSqlSync(
-             "SELECT id,transport_id,reg_table,start,count,period_ms FROM poll_ranges WHERE enabled=1")) {
+             "SELECT id,transport_id,reg_table,start,count,period_ms FROM poll_ranges WHERE enabled=1 ORDER BY id")) {
         auto const start = r["start"].as<int>();
         o << "[[poll_range]]\nmodule_id = "
           << tomlQuoted("poll_" + r["id"].as<std::string>()) << "\n"
@@ -284,7 +286,7 @@ std::string buildRuntimeToml(DbClientPtr const& db) {
 
     for (auto const& r : db->execSqlSync(
              "SELECT id,transport_id,reg_table,addr,type,word_order,scale,codec_id,kind "
-             "FROM datapoints WHERE enabled=1")) {
+             "FROM datapoints WHERE enabled=1 ORDER BY id")) {
         auto const type = r["type"].as<std::string>();
         o << "[[datapoint]]\nid = "
           << tomlQuoted(r["id"].as<std::string>()) << "\n"
@@ -308,12 +310,13 @@ std::string buildRuntimeToml(DbClientPtr const& db) {
     }
 
     for (auto const& r : db->execSqlSync(
-             "SELECT id,listen_address,listen_port,max_clients,range_start,range_count "
+             "SELECT id,listen_address,listen_port,max_clients,slave_id,range_start,range_count "
              "FROM modbus_servers WHERE enabled=1 ORDER BY id")) {
         o << "[[transport]]\nid = " << tomlQuoted(r["id"].as<std::string>())
           << "\nkind = \"modbus_tcp_server\""
           << "\nlisten_address = " << tomlQuoted(r["listen_address"].as<std::string>())
           << "\nlisten_port = " << r["listen_port"].as<int>()
+          << "\nslave_id = " << r["slave_id"].as<int>()
           << "\nmax_clients = " << r["max_clients"].as<int>()
           << "\n[[transport.listen_ranges]]\ntable = \"HR\"\nrange = ["
           << r["range_start"].as<int>() << ", " << r["range_count"].as<int>()
@@ -413,24 +416,23 @@ std::uint64_t recordVersion(DbClientPtr const& db,
                             std::string const& toml,
                             std::string const& note,
                             std::string const& author) {
-    db->execSqlSync("BEGIN IMMEDIATE");
-    try {
-        db->execSqlSync(
+    return withDbTransaction(db, [&](DbClientPtr const& tx) {
+        tx->execSqlSync(
             "UPDATE config_versions SET status='superseded' "
             "WHERE status='active'");
-        auto inserted = db->execSqlSync(
+        tx->execSqlSync(
             "INSERT INTO config_versions(status,snapshot_json,note,author,"
-            "applied_at) VALUES('active',$1,$2,$3,strftime('%s','now'))",
-            toml, note, author);
-        db->execSqlSync("COMMIT");
-        return inserted.insertId();
-    } catch (...) {
-        try {
-            db->execSqlSync("ROLLBACK");
-        } catch (...) {
-        }
-        throw;
-    }
+            "applied_at) VALUES('active',$1,$2,$3,$4)",
+            toml, note, author, std::chrono::duration_cast<std::chrono::seconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count());
+        auto const versions = tx->execSqlSync(
+            "SELECT version FROM config_versions ORDER BY version DESC LIMIT 1 OFFSET 99");
+        if (!versions.empty())
+            tx->execSqlSync("DELETE FROM config_versions WHERE status='superseded' AND version<$1",
+                            versions[0]["version"].as<std::int64_t>());
+        return tx->execSqlSync("SELECT version FROM config_versions WHERE status='active'")[0]["version"]
+            .as<std::uint64_t>();
+    });
 }
 
 } // namespace
@@ -442,11 +444,14 @@ void registerConfigApply(RuntimeHost& rt, std::string genPath) {
               std::function<void(HttpResponsePtr const&)>&& cb) {
             try {
                 auto database = app().getDbClient();
-                auto const rendered = buildRuntimeToml(database);
-                auto active = database->execSqlSync(
+                auto const [rendered, active] = withDbTransaction(database, [&](DbClientPtr const& tx) {
+                    auto rendered = buildRuntimeToml(tx);
+                    auto version = tx->execSqlSync(
                     "SELECT version,snapshot_json,author,note,applied_at "
                     "FROM config_versions WHERE status='active' "
                     "ORDER BY version DESC LIMIT 1");
+                    return std::pair{std::move(rendered), std::move(version)};
+                });
                 Json::Value result;
                 result["runtimeRunning"] = rt.running();
                 result["draftDirty"] =
@@ -475,9 +480,9 @@ void registerConfigApply(RuntimeHost& rt, std::string genPath) {
                 }
                 cb(wc::ok(result));
             } catch (DrogonDbException const& e) {
-                cb(fail(4000, e.base().what(), k500InternalServerError));
+                cb(internalError(e.base().what()));
             } catch (std::exception const& e) {
-                cb(fail(3001, e.what(), k400BadRequest));
+                cb(internalError(e.what()));
             }
         }, {Get});
 
@@ -493,7 +498,7 @@ void registerConfigApply(RuntimeHost& rt, std::string genPath) {
                 return;
             }
             try {
-                auto toml = buildRuntimeToml(app().getDbClient());
+                auto toml = withDbTransaction(app().getDbClient(), buildRuntimeToml);
                 std::string const tmp = genPath + ".validate";
                 std::string writeError;
                 if (!replaceFile(tmp, toml, writeError)) {
@@ -507,15 +512,17 @@ void registerConfigApply(RuntimeHost& rt, std::string genPath) {
                 Json::Value d; d["valid"] = ok; if (!ok) d["error"] = err;
                 cb(wc::ok(d));
             } catch (DrogonDbException const& e) {
-                cb(fail(4000, e.base().what(), k500InternalServerError));
+                cb(internalError(e.base().what()));
             } catch (std::exception const& e) {
-                cb(fail(3001, e.what(), k400BadRequest));
+                cb(internalError(e.what()));
             }
         }, {Post});
 
     // POST /api/v1/config/apply
     app().registerHandler("/api/v1/config/apply",
         [&rt, genPath](HttpRequestPtr const& request, std::function<void(HttpResponsePtr const&)>&& cb) {
+            auto controlLock = acquireControlConfigMutation();
+            if (!controlLock) { cb(fail(1003, "another control update is in progress", k409Conflict)); return; }
             std::unique_lock applyLock(g_applyMutex, std::try_to_lock);
             if (!applyLock.owns_lock()) {
                 cb(fail(
@@ -526,7 +533,7 @@ void registerConfigApply(RuntimeHost& rt, std::string genPath) {
             }
             try {
                 auto db = app().getDbClient();
-                auto toml = buildRuntimeToml(db);
+                auto toml = withDbTransaction(db, buildRuntimeToml);
                 std::string error;
                 if (!applyRuntimeConfig(rt, genPath, toml, error)) {
                     cb(fail(3001, error, k400BadRequest));
@@ -545,16 +552,14 @@ void registerConfigApply(RuntimeHost& rt, std::string genPath) {
                     d["version"] = Json::UInt64(version);
                 } catch (std::exception const& versionError) {
                     d["versionRecorded"] = false;
-                    d["warning"] =
-                        "runtime applied but version history failed: "
-                      + std::string(versionError.what());
-                    LOG_ERROR << d["warning"].asString();
+                    d["warning"] = "runtime applied but version history failed";
+                    LOG_ERROR << d["warning"].asString() << ": " << versionError.what();
                 }
                 cb(wc::ok(d));
             } catch (DrogonDbException const& e) {
-                cb(fail(4000, e.base().what(), k500InternalServerError));
+                cb(internalError(e.base().what()));
             } catch (std::exception const& e) {
-                cb(fail(3001, e.what(), k400BadRequest));
+                cb(internalError(e.what()));
             }
         }, {Post});
 
@@ -567,15 +572,17 @@ void registerConfigApply(RuntimeHost& rt, std::string genPath) {
                     "ORDER BY version DESC LIMIT 50");
                 cb(wc::ok(resultToArray(r)));
             } catch (DrogonDbException const& e) {
-                cb(fail(4000, e.base().what(), k500InternalServerError));
+                cb(internalError(e.base().what()));
             } catch (std::exception const& e) {
-                cb(fail(3001, e.what(), k400BadRequest));
+                cb(internalError(e.what()));
             }
         }, {Get});
 
     // POST /api/v1/config/versions/{v}/rollback
     app().registerHandler("/api/v1/config/versions/{v}/rollback",
         [&rt, genPath](HttpRequestPtr const& request, std::function<void(HttpResponsePtr const&)>&& cb, std::string v) {
+            auto controlLock = acquireControlConfigMutation();
+            if (!controlLock) { cb(fail(1003, "another control update is in progress", k409Conflict)); return; }
             std::unique_lock applyLock(g_applyMutex, std::try_to_lock);
             if (!applyLock.owns_lock()) {
                 cb(fail(
@@ -611,16 +618,14 @@ void registerConfigApply(RuntimeHost& rt, std::string genPath) {
                     result["version"] = Json::UInt64(version);
                 } catch (std::exception const& versionError) {
                     result["versionRecorded"] = false;
-                    result["warning"] =
-                        "runtime rolled back but version history failed: "
-                      + std::string(versionError.what());
-                    LOG_ERROR << result["warning"].asString();
+                    result["warning"] = "runtime rolled back but version history failed";
+                    LOG_ERROR << result["warning"].asString() << ": " << versionError.what();
                 }
                 cb(wc::ok(result));
             } catch (DrogonDbException const& e) {
-                cb(fail(4000, e.base().what(), k500InternalServerError));
+                cb(internalError(e.base().what()));
             } catch (std::exception const& e) {
-                cb(fail(3001, e.what(), k400BadRequest));
+                cb(internalError(e.what()));
             }
         }, {Post});
 }

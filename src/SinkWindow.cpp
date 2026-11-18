@@ -28,7 +28,7 @@ SinkWindow::SinkWindow(Config cfg, transport::Transport& transport)
     }
 }
 
-SinkWindow::~SinkWindow() = default;
+SinkWindow::~SinkWindow() { m_lifetime.reset(); }
 
 int            SinkWindow::size()         const noexcept { return m_cfg.size; }
 int            SinkWindow::startAddress() const noexcept { return m_cfg.startAddress; }
@@ -193,7 +193,9 @@ void SinkWindow::driveTick() {
     result->batch = std::move(batch);
     auto generation = std::make_shared<std::uint64_t>(gen);
     auto callback = m_cfg.onResult;
-    tag.onFinished = [this, result, generation, runGeneration, callback](sched::ResultKind kind) {
+    auto const life = std::weak_ptr<int>(m_lifetime);
+    tag.onFinished = [this, life, result, generation, runGeneration, callback](sched::ResultKind kind) {
+        if (life.expired()) return;
         if (m_runGeneration.load(std::memory_order_acquire) == runGeneration) {
             markFlushed(kind == sched::ResultKind::Ok, *generation);
             m_inFlight.store(false, std::memory_order_release);
@@ -207,7 +209,8 @@ void SinkWindow::driveTick() {
     };
     auto finish = tag.onFinished;
     auto const submission = m_transport->scheduler().submitAsync(std::move(tag),
-        [this, result, generation](sched::AsyncDone done) {
+        [this, life, result, generation](sched::AsyncDone done) {
+            if (life.expired()) { done(false); return; }
             // Snapshot at dispatch, not at enqueue: staged values replace
             // unsent values by register index. In-flight bytes stay unchanged.
             if (m_cfg.coalesceWrites) {

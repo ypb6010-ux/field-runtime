@@ -81,7 +81,8 @@ AsioModbusRtuClient::AsioModbusRtuClient(config::TransportConfig cfg,
                                          gateway_asio::io_context& io)
     : m_cfg(std::move(cfg))
     , m_io(&io)
-    , m_serial(io) {
+    , m_serial(std::make_shared<gateway_asio::serial_port>(io))
+    , m_reconnectTimer(std::make_unique<gateway_asio::steady_timer>(io)) {
     // RTU is strictly half-duplex with no transaction id: overlapping requests
     // on the line would consume each other's replies. Force single in-flight
     // regardless of the configured scheduler (unlike TCP, which disambiguates
@@ -98,6 +99,7 @@ AsioModbusRtuClient::AsioModbusRtuClient(config::TransportConfig cfg,
 }
 
 AsioModbusRtuClient::~AsioModbusRtuClient() {
+    m_lifetime.reset();
     disconnect();
 }
 
@@ -117,23 +119,23 @@ std::expected<void, std::string> AsioModbusRtuClient::applySerialOptions() {
     using sp = gateway_asio::serial_port_base;
     gateway_error_code ec;
 
-    m_serial.set_option(sp::baud_rate(unsigned(m_cfg.baudRate)), ec);
+    m_serial->set_option(sp::baud_rate(unsigned(m_cfg.baudRate)), ec);
     if (ec) return std::unexpected("set baud_rate failed: " + ec.message());
 
-    m_serial.set_option(sp::character_size(unsigned(m_cfg.dataBits)), ec);
+    m_serial->set_option(sp::character_size(unsigned(m_cfg.dataBits)), ec);
     if (ec) return std::unexpected("set character_size failed: " + ec.message());
 
     auto const stop = m_cfg.stopBits == 2 ? sp::stop_bits::two : sp::stop_bits::one;
-    m_serial.set_option(sp::stop_bits(stop), ec);
+    m_serial->set_option(sp::stop_bits(stop), ec);
     if (ec) return std::unexpected("set stop_bits failed: " + ec.message());
 
     auto parity = sp::parity::none;
     if (m_cfg.parity == "even") parity = sp::parity::even;
     else if (m_cfg.parity == "odd") parity = sp::parity::odd;
-    m_serial.set_option(sp::parity(parity), ec);
+    m_serial->set_option(sp::parity(parity), ec);
     if (ec) return std::unexpected("set parity failed: " + ec.message());
 
-    m_serial.set_option(sp::flow_control(sp::flow_control::none), ec);
+    m_serial->set_option(sp::flow_control(sp::flow_control::none), ec);
     if (ec) return std::unexpected("set flow_control failed: " + ec.message());
 
     return {};
@@ -142,19 +144,23 @@ std::expected<void, std::string> AsioModbusRtuClient::applySerialOptions() {
 std::expected<void, std::string> AsioModbusRtuClient::connect() {
     if (m_scheduler) m_scheduler->startAsync();
     std::lock_guard lk(m_portMtx);
+    ++m_generation;
     m_state.store(transport::ConnectionState::Connecting, std::memory_order_release);
 
     closePortLocked();
+    m_serial = std::make_shared<gateway_asio::serial_port>(*m_io);
     gateway_error_code ec;
-    m_serial.open(m_cfg.portName, ec);
+    m_serial->open(m_cfg.portName, ec);
     if (ec) {
         m_state.store(transport::ConnectionState::Error, std::memory_order_release);
+        scheduleReconnect();
         return std::unexpected("open serial '" + m_cfg.portName + "' failed: " + ec.message());
     }
 
     if (auto applied = applySerialOptions(); !applied) {
         closePortLocked();
         m_state.store(transport::ConnectionState::Error, std::memory_order_release);
+        scheduleReconnect();
         return std::unexpected("serial '" + m_cfg.portName + "': " + applied.error());
     }
 
@@ -164,9 +170,39 @@ std::expected<void, std::string> AsioModbusRtuClient::connect() {
 
 void AsioModbusRtuClient::disconnect() {
     std::lock_guard lk(m_portMtx);
+    ++m_generation;
+    gateway_error_code ignored;
+    m_reconnectTimer->cancel(ignored);
     if (m_scheduler) m_scheduler->stopAsync();
     closePortLocked();
     m_state.store(transport::ConnectionState::Disconnected, std::memory_order_release);
+}
+
+void AsioModbusRtuClient::requestReconnect() {
+    auto const generation = m_generation.load();
+    gateway_asio::post(*m_io, [this, life = std::weak_ptr<int>(m_lifetime), generation] {
+        if (life.expired() || generation != m_generation) return;
+        gateway_error_code ignored;
+        m_reconnectTimer->cancel(ignored);
+        m_state.store(transport::ConnectionState::Connecting, std::memory_order_release);
+        m_scheduler->cancelModule("control.write." + m_cfg.id);
+        (void)connect();
+    });
+}
+
+void AsioModbusRtuClient::scheduleReconnect() {
+    if (m_cfg.reconnectIntervalMs <= 0) return;
+    auto const generation = m_generation.load();
+    auto const life = std::weak_ptr<int>(m_lifetime);
+    gateway_asio::post(*m_io, [this, life, generation] {
+        if (life.expired() || generation != m_generation
+            || state() != transport::ConnectionState::Error) return;
+        m_reconnectTimer->expires_after(std::chrono::milliseconds(m_cfg.reconnectIntervalMs));
+        m_reconnectTimer->async_wait([this, life, generation](gateway_error_code const& ec) {
+            if (!ec && !life.expired() && generation == m_generation
+                && state() == transport::ConnectionState::Error) (void)connect();
+        });
+    });
 }
 
 sched::RequestScheduler& AsioModbusRtuClient::scheduler() {
@@ -198,11 +234,11 @@ transport::ReadResult AsioModbusRtuClient::read(transport::ReadRequest const& re
                                              std::uint16_t(req.count));
 
     std::lock_guard lk(m_portMtx);
-    if (!m_serial.is_open()) {
+    if (!m_serial->is_open()) {
         out.errorMessage = "Modbus RTU port is closed";
         return out;
     }
-    auto response = blockingTransact(m_serial, request, error);
+    auto response = blockingTransact(*m_serial, request, error);
     if (!error.empty()) {
         closePortLocked();
         m_state.store(transport::ConnectionState::Error, std::memory_order_release);
@@ -236,11 +272,11 @@ transport::WriteResult AsioModbusRtuClient::writeBatch(transport::WriteBatch con
         std::uint8_t(m_cfg.slaveId), std::uint16_t(batch.startAddress), batch.values);
 
     std::lock_guard lk(m_portMtx);
-    if (!m_serial.is_open()) {
+    if (!m_serial->is_open()) {
         return {false, "Modbus RTU port is closed"};
     }
     std::string error;
-    auto response = blockingTransact(m_serial, request, error);
+    auto response = blockingTransact(*m_serial, request, error);
     if (!error.empty()) {
         closePortLocked();
         m_state.store(transport::ConnectionState::Error, std::memory_order_release);
@@ -354,13 +390,15 @@ void AsioModbusRtuClient::writeAsync(transport::WriteBatch const& batch, WriteDo
 void AsioModbusRtuClient::transactAsync(
     std::shared_ptr<std::vector<std::uint8_t>> request,
     TransactDone done) {
+    std::shared_ptr<gateway_asio::serial_port> port;
+    auto const generation = m_generation.load();
     {
         std::lock_guard lk(m_portMtx);
-        if (!m_serial.is_open()) {
-            m_state.store(transport::ConnectionState::Disconnected, std::memory_order_release);
-            done({}, "Modbus RTU port is closed");
-            return;
-        }
+        port = m_serial;
+    }
+    if (!port->is_open() || state() != transport::ConnectionState::Connected) {
+        done({}, "Modbus RTU port is closed");
+        return;
     }
 
     struct Txn {
@@ -376,11 +414,20 @@ void AsioModbusRtuClient::transactAsync(
     txn->done = std::move(done);
     txn->timer = std::make_shared<gateway_asio::steady_timer>(*m_io);
 
-    auto finish = [this, txn](std::vector<std::uint8_t> response, std::string err) {
+    auto finish = [this, life = std::weak_ptr<int>(m_lifetime), generation, txn](
+                      std::vector<std::uint8_t> response, std::string err) {
         if (txn->finished) return;
         txn->finished = true;
         gateway_error_code ignored;
         txn->timer->cancel(ignored);
+        if (life.expired()) {
+            txn->done({}, "Modbus RTU client stopped");
+            return;
+        }
+        if (generation != m_generation) {
+            txn->done({}, "Modbus RTU port replaced");
+            return;
+        }
         if (!err.empty()) failPortAsync(err);
         txn->done(std::move(response), std::move(err));
     };
@@ -395,12 +442,12 @@ void AsioModbusRtuClient::transactAsync(
     // Read `n` more bytes into response[from..from+n), then continue.
     auto readMore = std::make_shared<std::function<void(std::size_t, std::size_t,
                                                         std::function<void()>)>>();
-    *readMore = [this, txn, finish, readMore](std::size_t from, std::size_t n,
+    *readMore = [port, txn, finish](std::size_t from, std::size_t n,
                                               std::function<void()> next) {
         txn->response.resize(from + n);
-        gateway_asio::async_read(m_serial,
+        gateway_asio::async_read(*port,
             gateway_asio::buffer(txn->response.data() + from, n),
-            [txn, finish, next = std::move(next)](gateway_error_code ec, std::size_t) {
+            [port, txn, finish, next = std::move(next)](gateway_error_code ec, std::size_t) {
                 if (txn->finished) return;
                 if (ec) {
                     finish({}, "Modbus RTU read failed: " + ec.message());
@@ -410,8 +457,8 @@ void AsioModbusRtuClient::transactAsync(
             });
     };
 
-    gateway_asio::async_write(m_serial, gateway_asio::buffer(*txn->request),
-        [this, txn, finish, readMore](gateway_error_code ec, std::size_t) {
+    gateway_asio::async_write(*port, gateway_asio::buffer(*txn->request),
+        [port, txn, finish, readMore](gateway_error_code ec, std::size_t) {
             if (txn->finished) return;
             if (ec) {
                 finish({}, "Modbus RTU write failed: " + ec.message());
@@ -442,9 +489,16 @@ void AsioModbusRtuClient::transactAsync(
 }
 
 void AsioModbusRtuClient::failPortAsync(std::string const&) {
-    std::lock_guard lk(m_portMtx);
-    closePortLocked();
-    m_state.store(transport::ConnectionState::Error, std::memory_order_release);
+    {
+        std::lock_guard lk(m_portMtx);
+        ++m_generation;
+        closePortLocked();
+        m_state.store(transport::ConnectionState::Error, std::memory_order_release);
+    }
+    m_scheduler->cancelModule("control.write." + m_cfg.id);
+    // RTU has no transaction ID. Do not immediately reuse the stream after
+    // a timeout: a late response could be indistinguishable from the next one.
+    scheduleReconnect();
 }
 
 void AsioModbusRtuClient::cacheHoldingRegisters(int startAddress,
@@ -468,9 +522,9 @@ core::RegisterWords AsioModbusRtuClient::snapshotHoldingRegisters(int start, int
 
 void AsioModbusRtuClient::closePortLocked() {
     gateway_error_code ignored;
-    if (m_serial.is_open()) {
-        m_serial.cancel(ignored);
-        m_serial.close(ignored);
+    if (m_serial->is_open()) {
+        m_serial->cancel(ignored);
+        m_serial->close(ignored);
     }
 }
 

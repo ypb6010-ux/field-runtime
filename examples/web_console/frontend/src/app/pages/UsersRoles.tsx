@@ -1,3 +1,4 @@
+import { useMutationGate } from "../useMutationGate";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { toast } from "sonner";
 import { AlertCircle, Loader2, Plus, RefreshCw, Pencil, KeyRound, Trash2 } from "lucide-react";
@@ -58,6 +59,7 @@ const formatTime = (value: string) => {
 };
 
 export function UsersRoles({ canWrite = true }: { canWrite?: boolean }) {
+  const mutation = useMutationGate();
   const [users, setUsers] = useState<UserRow[]>([]);
   const [roles, setRoles] = useState<RoleRow[]>([]);
   const [loading, setLoading] = useState(true);
@@ -68,6 +70,7 @@ export function UsersRoles({ canWrite = true }: { canWrite?: boolean }) {
   const [del, setDel] = useState<UserRow | null>(null);
   const [passwordUser, setPasswordUser] = useState<UserRow | null>(null);
   const [newPassword, setNewPassword] = useState("");
+  const [currentPassword, setCurrentPassword] = useState("");
 
   async function load() {
     setLoading(true);
@@ -102,6 +105,7 @@ export function UsersRoles({ canWrite = true }: { canWrite?: boolean }) {
   }
 
   async function createUser() {
+    if (!canWrite || !mutation.start()) return;
     try {
       await apiPost("/users", createForm);
       setCreateOpen(false);
@@ -110,10 +114,12 @@ export function UsersRoles({ canWrite = true }: { canWrite?: boolean }) {
     } catch (e) {
       toast.error(e instanceof Error ? e.message : "新增失败");
     }
+    finally { mutation.finish(); }
   }
 
   async function saveUser() {
     if (!editForm) return;
+    if (!canWrite || !mutation.start()) return;
     try {
       await apiPut(`/users/${encodeURIComponent(editForm.id)}`, { role: editForm.role, enabled: editForm.enabled ? 1 : 0 });
       setEditForm(null);
@@ -122,10 +128,12 @@ export function UsersRoles({ canWrite = true }: { canWrite?: boolean }) {
     } catch (e) {
       toast.error(e instanceof Error ? e.message : "保存失败");
     }
+    finally { mutation.finish(); }
   }
 
   async function deleteUser() {
     if (!del) return;
+    if (!canWrite || !mutation.start()) return;
     try {
       await apiDelete(`/users/${encodeURIComponent(del.id)}`);
       setDel(null);
@@ -134,6 +142,7 @@ export function UsersRoles({ canWrite = true }: { canWrite?: boolean }) {
     } catch (e) {
       toast.error(e instanceof Error ? e.message : "删除失败");
     }
+    finally { mutation.finish(); }
   }
 
   async function resetPassword() {
@@ -142,16 +151,20 @@ export function UsersRoles({ canWrite = true }: { canWrite?: boolean }) {
       toast.error("密码长度必须为 8..256 个字符");
       return;
     }
+    if (!canWrite || !mutation.start()) return;
     try {
       await apiPut(`/users/${encodeURIComponent(passwordUser.id)}/password`, {
         password: newPassword,
+        current_password: currentPassword,
       });
       toast.success(`已重置「${passwordUser.username}」的密码，现有会话已失效`);
       setPasswordUser(null);
       setNewPassword("");
+      setCurrentPassword("");
     } catch (resetError) {
       toast.error(resetError instanceof Error ? resetError.message : "密码重置失败");
     }
+    finally { mutation.finish(); }
   }
 
   return (
@@ -206,7 +219,7 @@ export function UsersRoles({ canWrite = true }: { canWrite?: boolean }) {
                         <TableCell className="text-right">
                           <div className="flex justify-end gap-1">
                             <Button variant="ghost" size="icon" className="size-7" title="编辑" disabled={!canWrite} onClick={() => openEdit(u)}><Pencil className="size-3.5" /></Button>
-                            <Button variant="ghost" size="icon" className="size-7" title="重置密码" disabled={!canWrite} onClick={() => { setPasswordUser(u); setNewPassword(""); }}><KeyRound className="size-3.5" /></Button>
+                            <Button variant="ghost" size="icon" className="size-7" title="重置密码" disabled={!canWrite} onClick={() => { setPasswordUser(u); setNewPassword(""); setCurrentPassword(""); }}><KeyRound className="size-3.5" /></Button>
                             <Button variant="ghost" size="icon" className="size-7 text-red-600" title="删除" disabled={!canWrite} onClick={() => setDel(u)}><Trash2 className="size-3.5" /></Button>
                           </div>
                         </TableCell>
@@ -291,7 +304,7 @@ export function UsersRoles({ canWrite = true }: { canWrite?: boolean }) {
           </div>
           <DialogFooter>
             <Button variant="outline" onClick={() => setCreateOpen(false)}>取消</Button>
-            <Button onClick={createUser} disabled={!createForm.username || !createForm.role || createForm.password.length < 8 || createForm.password.length > 256}>确认新增</Button>
+            <Button onClick={createUser} disabled={mutation.busy || !createForm.username || !createForm.role || createForm.password.length < 8 || createForm.password.length > 256}>确认新增</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
@@ -315,7 +328,7 @@ export function UsersRoles({ canWrite = true }: { canWrite?: boolean }) {
           )}
           <DialogFooter>
             <Button variant="outline" onClick={() => setEditForm(null)}>取消</Button>
-            <Button onClick={saveUser} disabled={!editForm?.role}>保存</Button>
+            <Button onClick={saveUser} disabled={mutation.busy || !editForm?.role}>保存</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
@@ -328,7 +341,7 @@ export function UsersRoles({ canWrite = true }: { canWrite?: boolean }) {
           </DialogHeader>
           <DialogFooter>
             <Button variant="outline" onClick={() => setDel(null)}>取消</Button>
-            <Button variant="destructive" onClick={deleteUser}>确认删除</Button>
+            <Button disabled={mutation.busy} variant="destructive" onClick={deleteUser}>确认删除</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
@@ -341,6 +354,10 @@ export function UsersRoles({ canWrite = true }: { canWrite?: boolean }) {
               为「{passwordUser?.username}」设置新密码。成功后该用户的所有现有会话会立即失效。
             </DialogDescription>
           </DialogHeader>
+          <Field label="当前管理员密码">
+            <Input type="password" autoComplete="current-password" maxLength={256}
+              value={currentPassword} onChange={(event) => setCurrentPassword(event.target.value)} />
+          </Field>
           <Field label="新密码">
             <Input
               type="password"
@@ -353,7 +370,7 @@ export function UsersRoles({ canWrite = true }: { canWrite?: boolean }) {
           </Field>
           <DialogFooter>
             <Button variant="outline" onClick={() => setPasswordUser(null)}>取消</Button>
-            <Button onClick={resetPassword} disabled={newPassword.length < 8 || newPassword.length > 256}>确认重置</Button>
+            <Button onClick={resetPassword} disabled={mutation.busy || !currentPassword || newPassword.length < 8 || newPassword.length > 256}>确认重置</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>

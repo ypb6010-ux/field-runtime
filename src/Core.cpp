@@ -138,15 +138,65 @@ dp::PortRef makePortRef(config::PortRefConfig const& pc,
 } // namespace
 
 class CoreImpl : public ICore {
+    struct BridgeMirrorState;
+    struct RuntimeGraph;
+
+    struct GraphAccess {
+        std::mutex mutex;
+        RuntimeGraph* graph = nullptr;
+        std::atomic_bool active{false};
+        bool writable = true; // permit plugin initialization to stage into its own graph
+    };
+
+    struct RuntimeGraph {
+        RuntimeGraph() {
+            codecs->loadBuiltins();
+            access->graph = this;
+        }
+        ~RuntimeGraph() {
+            {
+                std::lock_guard lock(access->mutex);
+                access->graph = nullptr;
+                access->active.store(false, std::memory_order_release);
+            }
+            relays.clear();
+            modules->stopAll();
+            transports.clear(); // drain completions before releasing modules
+            modules.reset();
+            if (ports) ports->clearInputs();
+            plugins.reset();
+            ports.reset();
+        }
+
+        transport::Transport* findTransport(std::string const& id) const {
+            auto const it = transports.find(id);
+            return it == transports.end() ? nullptr : it->second.get();
+        }
+
+        QString configDir;
+        bus::EventBus events;
+        std::vector<bus::Subscription> relays;
+        std::shared_ptr<GraphAccess> access = std::make_shared<GraphAccess>();
+        std::unique_ptr<codec::CodecRegistry> codecs = std::make_unique<codec::CodecRegistry>();
+        std::unique_ptr<dp::DatapointRegistry> dps = std::make_unique<dp::DatapointRegistry>();
+        std::unique_ptr<module::ModuleRegistry> modules = std::make_unique<module::ModuleRegistry>();
+        std::unique_ptr<plugin::PluginRegistry> plugins = std::make_unique<plugin::PluginRegistry>();
+        std::unique_ptr<plugin::PortRegistry> ports;
+        std::map<std::string, std::unique_ptr<transport::Transport>> transports;
+        std::vector<module::PollRange*> polls;
+        std::vector<module::SinkWindow*> sinks;
+        std::map<std::string, std::shared_ptr<dp::Datapoint>> datapointById;
+        std::vector<config::RouteConfig> routes;
+        std::vector<config::BridgeConfig> bridges;
+        std::vector<std::shared_ptr<BridgeMirrorState>> mirrorStates;
+        std::vector<module::SinkWindow*> bridgeSinks;
+    };
+
 public:
     explicit CoreImpl(bool installDefaultConsole)
         : m_logger(std::make_unique<log::Logger>())
         , m_bus(std::make_unique<bus::EventBus>())
-        , m_codecs(std::make_unique<codec::CodecRegistry>())
-        , m_dps(std::make_unique<dp::DatapointRegistry>())
-        , m_modules(std::make_unique<module::ModuleRegistry>())
-        , m_plugins(std::make_unique<plugin::PluginRegistry>()) {
-        m_codecs->loadBuiltins();
+        , m_graph(std::make_unique<RuntimeGraph>()) {
         // Built-in console sink so diagnostics surface out of the box; the app
         // adds file / DB sinks via logger().addSink(...). Apps that want to
         // filter or suppress console output pass installDefaultConsole=false
@@ -167,39 +217,8 @@ public:
 #endif
 
     ~CoreImpl() override {
-        // Async-safe teardown order:
-        //   1. drop event-bus subscriptions (no more routing into modules);
-        //   2. stop the module tick driver so no NEW driveTick() is issued
-        //      (modules stay alive);
-        //   3. destroy the transports — each stops its scheduler's async pump
-        //      (stopAsync) then joins its worker thread, SAFELY ABANDONING any
-        //      in-flight completion (a pending reply may be cancelled, not
-        //      delivered). Whatever completion does still run invokes module
-        //      callbacks (apply result / clear in-flight), so the modules MUST
-        //      still be alive here — hence transports before modules. The
-        //      modules' raw Transport* go dangling but are never dereferenced
-        //      after the tick driver stopped;
-        //   4. now destroy the modules;
-        //   5. datapoints / codecs / bus, then the logger last.
-        stopMirrorPump();                      // no bridge mirror fires during teardown
-        m_bridgeFwdSinks.clear();              // raw ptrs owned by m_modules
-        m_transportEventSub.reset();
-        m_transportStateSub.reset();
-        m_peerSessionSub.reset();
-        m_pollRangeCompletedSub.reset();
-        m_serverWriteSub.reset();
-        joinConnectThreads();                  // no connect() in flight on a dying transport
-        if (m_modules) m_modules->stopAll();   // stop ticks; keep modules alive
-        m_transports.clear();                  // join worker threads → drain in-flight
-        m_pollRangePtrs.clear();
-        m_sinkWindowPtrs.clear();
-        m_modules.reset();                     // safe: no completion can fire now
-        m_bridgeMirrorStates.clear();
-        m_bridges.clear();
-        m_plugins.reset();                     // destroy plugins (and their port emitters) first
-        m_ports.reset();                       // then the port registry (drops its bus sub)
-        m_dps.reset();
-        m_codecs.reset();
+        stop();
+        m_graph.reset();
         m_bus.reset();
         // Logger last — subsystems above may log during teardown.
 #ifdef CORE_HAS_QML
@@ -211,6 +230,10 @@ public:
 
     std::expected<void, config::ValidationErrors>
     loadConfig(std::string const& path) override {
+        if (QThread::currentThread() != m_pump.thread()) {
+            return std::unexpected(config::ValidationErrors{
+                {"core", "loadConfig", "call must run on the Core owning thread", -1}});
+        }
         std::lock_guard lifecycleLock(m_lifecycleMutex);
         if (m_started.load(std::memory_order_acquire)) {
             return std::unexpected(config::ValidationErrors{
@@ -234,16 +257,12 @@ public:
         }
 
         auto built = buildRuntimeFromSchema(*schema, path);
-        if (!built.has_value()) {
-            destroyRuntimeGraph();
-            initializeRuntimeGraph();
-            return built;
-        }
+        if (!built) return std::unexpected(std::move(built.error()));
+        auto filter = configFilter(*schema);
+        m_graph = std::move(*built);
+        enableGraph(*m_graph);
+        m_logger->setFilter(std::move(filter));
         m_configLoaded = true;
-        m_activeSchema = *schema;
-        m_activeConfigPath =
-            QFileInfo(QString::fromStdString(path)).absoluteFilePath()
-                .toStdString();
         refreshSnapshotCache();
         m_logger->logf(log::LogLevel::Info, "config", path,
                        "loaded",
@@ -254,6 +273,10 @@ public:
 
     std::expected<void, config::ValidationErrors>
     reloadConfig(std::string const& path) override {
+        if (QThread::currentThread() != m_pump.thread()) {
+            return std::unexpected(config::ValidationErrors{
+                {"core", "reloadConfig", "call must run on the Core owning thread", -1}});
+        }
         std::lock_guard lifecycleLock(m_lifecycleMutex);
         if (m_reloadInProgress.exchange(true, std::memory_order_acq_rel)) {
             return std::unexpected(config::ValidationErrors{
@@ -267,7 +290,7 @@ public:
             }
         } resetReloadFlag{m_reloadInProgress};
 
-        if (!m_configLoaded || !m_activeSchema.has_value()) {
+        if (!m_configLoaded) {
             return std::unexpected(config::ValidationErrors{
                 {"core", "reloadConfig",
                  "no active configuration to reload", -1}});
@@ -289,69 +312,102 @@ public:
 
         bool const wasRunning =
             m_started.load(std::memory_order_acquire);
-        auto const previousSchema = *m_activeSchema;
-        auto const previousPath = m_activeConfigPath;
-        if (wasRunning) stop();
-        destroyRuntimeGraph();
-        initializeRuntimeGraph();
-
         auto built = buildRuntimeFromSchema(*candidateSchema, absolutePath);
-        if (built.has_value()) {
-            m_configLoaded = true;
-            m_activeSchema = *candidateSchema;
-            m_activeConfigPath = absolutePath;
-            refreshSnapshotCache();
-            for (auto const& transportConfig
-                 : candidateSchema->transports) {
-                if (transportConfig.kind
-                    == transport::TransportKind::ModbusTcpServer) {
-                    setServerForwardEnabled(transportConfig.id, false);
-                }
-            }
-            ++m_datapointGeneration;
-            if (wasRunning) start();
-            m_bus->publish(
-                bus::DatapointModelRebuilt{m_datapointGeneration});
-            m_bus->publish(bus::ConfigReloadSucceeded{absolutePath});
-            return {};
+        auto fail = [this, &absolutePath](config::ValidationErrors errors)
+            -> std::expected<void, config::ValidationErrors> {
+            m_bus->publish(bus::ConfigReloadFailed{absolutePath, summarizeErrors(errors)});
+            return std::unexpected(std::move(errors));
+        };
+        if (!built) return fail(std::move(built.error()));
+
+        // A live listener can't be bound twice. Retain the old graph (and its
+        // point objects) while starting the candidate listeners in isolation.
+        auto filter = configFilter(*candidateSchema);
+        auto candidate = std::move(*built);
+        std::unordered_map<std::string, bool> nextForwarding;
+        for (auto const& [id, transport] : candidate->transports) {
+            if (transport->kind() == transport::TransportKind::ModbusTcpServer)
+                nextForwarding.emplace(id, false);
         }
 
-        auto reloadErrors = built.error();
-        destroyRuntimeGraph();
-        initializeRuntimeGraph();
-        auto rollback = buildRuntimeFromSchema(previousSchema, previousPath);
-        if (rollback.has_value()) {
-            m_configLoaded = true;
-            m_activeSchema = previousSchema;
-            m_activeConfigPath = previousPath;
-            refreshSnapshotCache();
-            if (wasRunning) start();
-        } else {
-            reloadErrors.insert(reloadErrors.end(),
-                                rollback.error().begin(),
-                                rollback.error().end());
+        if (wasRunning) stop();
+        disableGraph(*m_graph);
+        auto previous = std::move(m_graph);
+        m_graph = std::move(candidate);
+        {
+            std::lock_guard lock(m_forwardMtx);
+            m_forwardEnabled.swap(nextForwarding);
         }
-        auto const reason = summarizeErrors(reloadErrors);
-        m_bus->publish(bus::ConfigReloadFailed{absolutePath, reason});
-        return std::unexpected(std::move(reloadErrors));
+
+        config::ValidationErrors errors;
+        try {
+            if (wasRunning) startRequiredListeners(*m_graph);
+            refreshSnapshotCache();
+            if (wasRunning) startGraph(false);
+            for (auto const& [id, transport] : m_graph->transports) {
+                if (transport->kind() == transport::TransportKind::ModbusTcpServer)
+                    zeroBridgeForward(id);
+            }
+            enableGraph(*m_graph);
+            refreshSnapshotCache();
+        } catch (std::exception const& error) {
+            errors.push_back({"core", "activation", error.what(), -1});
+        } catch (...) {
+            errors.push_back({"core", "activation", "unknown runtime activation error", -1});
+        }
+
+        if (!errors.empty()) {
+            disableGraph(*m_graph);
+            if (m_started.load(std::memory_order_acquire)) stopGraph(false);
+            m_graph.reset(); // releases candidate listeners before restarting the old graph
+            m_graph = std::move(previous);
+            {
+                std::lock_guard lock(m_forwardMtx);
+                m_forwardEnabled.swap(nextForwarding);
+            }
+            refreshSnapshotCache();
+            try {
+                if (wasRunning) {
+                    startRequiredListeners(*m_graph);
+                    startGraph(false);
+                }
+                enableGraph(*m_graph);
+                refreshSnapshotCache();
+                if (wasRunning) announceReady();
+            } catch (std::exception const& error) {
+                if (m_started.load(std::memory_order_acquire)) stopGraph(false);
+                errors.push_back({"core", "rollback", error.what(), -1});
+            } catch (...) {
+                if (m_started.load(std::memory_order_acquire)) stopGraph(false);
+                errors.push_back({"core", "rollback", "unknown runtime restart error", -1});
+            }
+            return fail(std::move(errors));
+        }
+
+        m_logger->setFilter(std::move(filter));
+        previous.reset();
+        ++m_datapointGeneration;
+        m_bus->publish(bus::DatapointModelRebuilt{m_datapointGeneration});
+        if (wasRunning) announceReady();
+        m_bus->publish(bus::ConfigReloadSucceeded{absolutePath});
+        return {};
     }
 
     bus::EventBus&            bus()        override { return *m_bus; }
-    dp::DatapointRegistry&    datapoints() override { return *m_dps; }
-    codec::CodecRegistry&     codecs()     override { return *m_codecs; }
-    module::ModuleRegistry&   modules()    override { return *m_modules; }
-    plugin::PluginRegistry&   plugins()    override { return *m_plugins; }
+    dp::DatapointRegistry&    datapoints() override { return *m_graph->dps; }
+    codec::CodecRegistry&     codecs()     override { return *m_graph->codecs; }
+    module::ModuleRegistry&   modules()    override { return *m_graph->modules; }
+    plugin::PluginRegistry&   plugins()    override { return *m_graph->plugins; }
     log::Logger&              logger()     override { return *m_logger; }
 
     transport::Transport* transport(std::string const& id) const override {
-        auto it = m_transports.find(id);
-        return it == m_transports.end() ? nullptr : it->second.get();
+        return m_graph->findTransport(id);
     }
 
     std::vector<std::string> transportIds() const override {
         std::vector<std::string> ids;
-        ids.reserve(m_transports.size());
-        for (auto const& [id, t] : m_transports) ids.push_back(id);
+        ids.reserve(m_graph->transports.size());
+        for (auto const& [id, t] : m_graph->transports) ids.push_back(id);
         return ids;
     }
 
@@ -411,7 +467,18 @@ public:
     }
 
     void start() override {
+        Q_ASSERT(QThread::currentThread() == m_pump.thread());
         std::lock_guard lifecycleLock(m_lifecycleMutex);
+        startGraph(true);
+    }
+
+    void stop() override {
+        Q_ASSERT(QThread::currentThread() == m_pump.thread());
+        std::lock_guard lifecycleLock(m_lifecycleMutex);
+        stopGraph(true);
+    }
+
+    void startGraph(bool announce) {
         if (m_started.load(std::memory_order_acquire)) {
             return;              // a second start() must not spawn a second
         }                        // concurrent connect() per transport
@@ -422,48 +489,73 @@ public:
         // not stall start() for its whole connect timeout. The threads are
         // joined at stop()/teardown. Modules start polling immediately; reads
         // before a connection completes simply report "not connected".
-        for (auto& [id, t] : m_transports) {
+        for (auto& [id, t] : m_graph->transports) {
+            if (t->state() == transport::ConnectionState::Connected) continue;
             transport::Transport* tp = t.get();
-            m_connectThreads.emplace_back([tp]() { (void)tp->connect(); });
+            m_connectThreads.emplace_back(
+                [tp](std::stop_token cancel) { (void)tp->connect(cancel); });
         }
-        m_modules->startAll();
+        m_graph->modules->startAll();
         startStatsPump();
         startMirrorPump();
+        if (announce) announceReady();
+    }
+
+    void announceReady() {
         m_bus->publish(bus::CoreReady{});
         m_logger->logf(log::LogLevel::Info, "core", "ICore", "started");
     }
 
-    void stop() override {
-        std::lock_guard lifecycleLock(m_lifecycleMutex);
+    void stopGraph(bool announce) {
         if (!m_started.load(std::memory_order_acquire)) return;
         m_started.store(false, std::memory_order_release);
         m_logger->logf(log::LogLevel::Info, "core", "ICore", "stopping");
         joinConnectThreads();   // no connect in flight before we disconnect
-        m_bus->publish(bus::CoreStopping{});
+        if (announce) m_bus->publish(bus::CoreStopping{});
         stopStatsPump();
         stopMirrorPump();
-        m_modules->stopAll();
-        for (auto& [id, t] : m_transports) t->disconnect();
-        m_logger->flush();
+        m_graph->modules->stopAll();
+        for (auto& [id, t] : m_graph->transports) t->disconnect();
+        m_transportEventSub.reset();
+        m_transportStateSub.reset();
+        m_peerSessionSub.reset();
+        m_pollRangeCompletedSub.reset();
+        m_serverWriteSub.reset();
     }
 
     void joinConnectThreads() {
+        for (auto& th : m_connectThreads) th.request_stop();
         for (auto& th : m_connectThreads) {
             if (th.joinable()) th.join();
         }
         m_connectThreads.clear();
     }
 
+    static void startRequiredListeners(RuntimeGraph& graph) {
+        std::vector<transport::Transport*> opened;
+        opened.reserve(graph.transports.size());
+        for (auto const& [id, transport] : graph.transports) {
+            if (transport->kind() != transport::TransportKind::ModbusTcpServer) continue;
+            auto connected = transport->connect();
+            if (!connected) {
+                transport->disconnect();
+                for (auto* listener : opened) listener->disconnect();
+                throw std::runtime_error("listener '" + id + "': " + connected.error());
+            }
+            opened.push_back(transport.get());
+        }
+    }
+
     void pollAllOnce() {
-        for (auto* poll : m_pollRangePtrs) poll->pollOnce();
+        for (auto* poll : m_graph->polls) poll->pollOnce();
     }
 
     void tickSinkWindowsOnce() {
-        for (auto* sw : m_sinkWindowPtrs) sw->onTick();
+        for (auto* sw : m_graph->sinks) sw->onTick();
     }
 
     void publishSchedulerStatsOnce() {
-        for (auto& [id, t] : m_transports) {
+        for (auto& [id, t] : m_graph->transports) {
             auto const stats = t->scheduler().stats();
             auto const now = std::chrono::system_clock::now();
             std::optional<bus::SchedulerCircuitChanged> transition;
@@ -497,20 +589,49 @@ private:
         return summary;
     }
 
-    std::expected<void, config::ValidationErrors>
+    log::LogFilter configFilter(config::ConfigSchema const& schema) const {
+        auto filter = m_logger->filter();
+        if (!schema.meta.logLevel.empty())
+            filter.setDefaultMinLevel(log::levelFromString(schema.meta.logLevel));
+        return filter;
+    }
+
+    template<class Event>
+    void relay(RuntimeGraph& graph) {
+        graph.relays.push_back(graph.events.subscribe<Event>(
+            [this, access = graph.access](Event const& event) {
+                if (access->active.load(std::memory_order_acquire)) m_bus->publish(event);
+            }));
+    }
+
+    static void enableGraph(RuntimeGraph& graph) {
+        std::lock_guard lock(graph.access->mutex);
+        graph.access->writable = true;
+        graph.access->active.store(true, std::memory_order_release);
+    }
+
+    static void disableGraph(RuntimeGraph& graph) {
+        std::lock_guard lock(graph.access->mutex);
+        graph.access->writable = false;
+        graph.access->active.store(false, std::memory_order_release);
+    }
+
+    std::expected<std::unique_ptr<RuntimeGraph>, config::ValidationErrors>
     buildRuntimeFromSchema(config::ConfigSchema const& schema,
                            std::string const& path) {
-        m_configDir =
-            QFileInfo(QString::fromStdString(path)).absolutePath();
-        if (!schema.meta.logLevel.empty()) {
-            m_logger->setThreshold(
-                log::levelFromString(schema.meta.logLevel));
-        }
         try {
-            auto errors = wireFromSchema(schema);
+            auto graph = std::make_unique<RuntimeGraph>();
+            graph->configDir = QFileInfo(QString::fromStdString(path)).absolutePath();
+            auto errors = wireFromSchema(*graph, schema);
             if (!errors.empty()) {
                 return std::unexpected(std::move(errors));
             }
+            relay<bus::TransportEvent>(*graph);
+            relay<bus::TransportStateChanged>(*graph);
+            relay<bus::PeerSessionChanged>(*graph);
+            relay<bus::ServerWriteEvent>(*graph);
+            relay<bus::PollRangeCompleted>(*graph);
+            return graph;
         } catch (std::exception const& error) {
             return std::unexpected(config::ValidationErrors{
                 {"core", "initialization",
@@ -523,76 +644,22 @@ private:
                  "runtime graph initialization failed with unknown exception",
                  -1}});
         }
-        return {};
-    }
-
-    void destroyRuntimeGraph() {
-        if (m_started.load(std::memory_order_acquire)) stop();
-        stopStatsPump();
-        stopMirrorPump();
-        m_transportEventSub.reset();
-        m_transportStateSub.reset();
-        m_peerSessionSub.reset();
-        m_pollRangeCompletedSub.reset();
-        m_serverWriteSub.reset();
-        joinConnectThreads();
-        if (m_modules) m_modules->stopAll();
-
-        // Transport destruction drains worker/scheduler callbacks. Keep
-        // modules and bridge state alive until all transports are gone.
-        m_transports.clear();
-        m_pollRangePtrs.clear();
-        m_sinkWindowPtrs.clear();
-        m_bridgeFwdSinks.clear();
-        m_modules.reset();
-
-        // Plugins may own emitters bound into PortRegistry; unload their code
-        // and objects before invalidating that registry.
-        m_plugins.reset();
-        m_ports.reset();
-        m_datapointById.clear();
-        m_routes.clear();
-        m_bridgeMirrorStates.clear();
-        m_bridges.clear();
-        m_dps.reset();
-        m_codecs.reset();
-        {
-            std::lock_guard lock(m_forwardMtx);
-            m_forwardEnabled.clear();
-        }
-        {
-            std::lock_guard lock(m_snapshotMutex);
-            m_transportStatusCache.clear();
-            m_peerSessionCache.clear();
-            m_schedulerCircuitCache.clear();
-        }
-        m_configLoaded = false;
-        m_activeSchema.reset();
-        m_activeConfigPath.clear();
-    }
-
-    void initializeRuntimeGraph() {
-        m_codecs = std::make_unique<codec::CodecRegistry>();
-        m_codecs->loadBuiltins();
-        m_dps = std::make_unique<dp::DatapointRegistry>();
-        m_modules = std::make_unique<module::ModuleRegistry>();
-        m_plugins = std::make_unique<plugin::PluginRegistry>();
     }
 
     config::ValidationErrors
-    wireFromSchema(config::ConfigSchema const& schema) {
-        auto errors = registerCustomCodecs(schema);
+    wireFromSchema(RuntimeGraph& graph, config::ConfigSchema const& schema) {
+        auto errors = registerCustomCodecs(graph, schema);
         if (!errors.empty()) return errors;
-        buildTransports(schema);
-        auto byId = buildDatapoints(schema);
-        buildPollRanges(schema, byId);
-        buildSinkWindows(schema);
-        buildHeartbeats(schema);
-        buildAckWatches(schema);
-        buildCommands(schema);
-        m_routes = schema.routes;
-        buildBridges(schema);
-        auto pluginErrors = loadPlugins(schema);
+        buildTransports(graph, schema);
+        auto byId = buildDatapoints(graph, schema);
+        buildPollRanges(graph, schema, byId);
+        buildSinkWindows(graph, schema);
+        buildHeartbeats(graph, schema);
+        buildAckWatches(graph, schema);
+        buildCommands(graph, schema);
+        graph.routes = schema.routes;
+        buildBridges(graph, schema);
+        auto pluginErrors = loadPlugins(graph, schema);
         errors.insert(errors.end(),
                       std::make_move_iterator(pluginErrors.begin()),
                       std::make_move_iterator(pluginErrors.end()));
@@ -603,16 +670,16 @@ private:
     // exist), then notify all that Core is wired. dll paths resolve against the
     // config dir when relative.
     config::ValidationErrors
-    loadPlugins(config::ConfigSchema const& schema) {
+    loadPlugins(RuntimeGraph& graph, config::ConfigSchema const& schema) {
         config::ValidationErrors errors;
         if (schema.plugins.empty()) return errors;
-        m_ports = std::make_unique<plugin::PortRegistry>(*m_dps, *m_bus);
+        graph.ports = std::make_unique<plugin::PortRegistry>(*graph.dps, graph.events);
         for (std::size_t i = 0; i < schema.plugins.size(); ++i) {
             auto const& pc = schema.plugins[i];
             QString dll = qs(pc.dllPath);
-            if (QFileInfo(dll).isRelative() && !m_configDir.isEmpty())
-                dll = QDir(m_configDir).filePath(dll);
-            if (!m_plugins->load(dll.toStdString())) {
+            if (QFileInfo(dll).isRelative() && !graph.configDir.isEmpty())
+                dll = QDir(graph.configDir).filePath(dll);
+            if (!graph.plugins->load(dll.toStdString())) {
                 m_logger->logf(log::LogLevel::Error, "plugin", dll.toStdString(),
                                "failed to load plugin '" + pc.name + "'");
                 errors.push_back(
@@ -623,8 +690,8 @@ private:
             }
         }
         if (!errors.empty()) return errors;
-        m_plugins->registerAllPorts(*m_ports);
-        for (auto* p : m_plugins->all()) p->onInitialized();
+        graph.plugins->registerAllPorts(*graph.ports);
+        for (auto* p : graph.plugins->all()) p->onInitialized();
         return errors;
     }
 
@@ -655,7 +722,7 @@ private:
                 [this](bus::TransportEvent const& e) {
                     logTransportEvent(e);
                     if (e.kind != bus::TransportEventKind::Connected) return;
-                    for (auto* sw : m_sinkWindowPtrs) {
+                    for (auto* sw : m_graph->sinks) {
                         if (sw->transportId() == e.transportId) sw->forceFlush();
                     }
                 }));
@@ -735,7 +802,7 @@ private:
     void refreshSnapshotCache() {
         std::map<std::string, transport::TransportStatus> statuses;
         std::map<std::string, std::vector<transport::PeerSession>> peers;
-        for (auto const& [id, live] : m_transports) {
+        for (auto const& [id, live] : m_graph->transports) {
             auto status = live->status();
             status.transportId = id;
             if (status.changedAt.time_since_epoch().count() == 0) {
@@ -747,6 +814,7 @@ private:
         std::lock_guard lock(m_snapshotMutex);
         m_transportStatusCache = std::move(statuses);
         m_peerSessionCache = std::move(peers);
+        m_schedulerCircuitCache.clear();
     }
 
     void routeServerWrite(bus::ServerWriteEvent const& e) {
@@ -754,10 +822,10 @@ private:
         // at each `from` datapoint whose source is the server transport and
         // whose source address falls within the written range, then call
         // stageRegister on the SinkWindow associated with the `to` datapoint.
-        for (auto const& r : m_routes) {
-            auto fromIt = m_datapointById.find(r.from);
-            auto toIt   = m_datapointById.find(r.to);
-            if (fromIt == m_datapointById.end() || toIt == m_datapointById.end()) continue;
+        for (auto const& r : m_graph->routes) {
+            auto fromIt = m_graph->datapointById.find(r.from);
+            auto toIt   = m_graph->datapointById.find(r.to);
+            if (fromIt == m_graph->datapointById.end() || toIt == m_graph->datapointById.end()) continue;
             auto const& fromDp = fromIt->second;
             auto const& toDp   = toIt->second;
             if (!fromDp->source().has_value()) continue;
@@ -773,14 +841,14 @@ private:
             auto const& sink = *toDp->sink();
             module::SinkWindow* target = nullptr;
             // Look up by named window first, fall back to address-based match.
-            for (auto* sw : m_sinkWindowPtrs) {
+            for (auto* sw : m_graph->sinks) {
                 if (!sink.window.empty() && sw->id() == sink.window) {
                     target = sw;
                     break;
                 }
             }
             if (!target && !sink.transport.empty()) {
-                for (auto* sw : m_sinkWindowPtrs) {
+                for (auto* sw : m_graph->sinks) {
                     if (sw->transportId() != sink.transport) continue;
                     int const addr = sink.address;
                     if (addr < sw->startAddress()
@@ -800,24 +868,24 @@ private:
     }
 
     // ——— 整段桥接(替代旧 ModbusServer 中继) ———
-    void buildBridges(config::ConfigSchema const& schema) {
-        m_bridges = schema.bridges;
-        m_bridgeMirrorStates.clear();
-        m_bridgeMirrorStates.reserve(m_bridges.size());
-        for (size_t i = 0; i < m_bridges.size(); ++i) {
-            m_bridgeMirrorStates.push_back(
+    void buildBridges(RuntimeGraph& graph, config::ConfigSchema const& schema) {
+        graph.bridges = schema.bridges;
+        graph.mirrorStates.clear();
+        graph.mirrorStates.reserve(graph.bridges.size());
+        for (size_t i = 0; i < graph.bridges.size(); ++i) {
+            graph.mirrorStates.push_back(
                 std::make_shared<BridgeMirrorState>());
         }
-        m_bridgeFwdSinks.assign(m_bridges.size(), nullptr);
-        for (int i = 0; i < int(m_bridges.size()); ++i) {
-            auto const& b = m_bridges[size_t(i)];
+        graph.bridgeSinks.assign(graph.bridges.size(), nullptr);
+        for (int i = 0; i < int(graph.bridges.size()); ++i) {
+            auto const& b = graph.bridges[size_t(i)];
             // 转发走 PLC 侧的 SinkWindow(同 route 路径):线程安全地 stageRegister,
             // 由 TickDriver 在生命周期线程带重试/coalesce 地刷到 PLC —— 避免单次
             // submitAsync 在调度器繁忙时被丢弃。
             if (b.writeCount > 0) {
-                if (auto* plc = transport(b.plc)) {
+                if (auto* plc = graph.findTransport(b.plc)) {
                     module::SinkWindow::Config cfg;
-                    cfg.onResult = writeFeedback();
+                    cfg.onResult = writeFeedback(graph);
                     cfg.moduleId       = "bridge.fwd." + b.server;
                     cfg.table          = core::RegisterTable::HoldingRegister;
                     cfg.startAddress   = b.writeStart - b.offset;
@@ -827,9 +895,9 @@ private:
                     cfg.keepAlivePeriodMs = 0;
                     cfg.coalesceWrites = true;
                     auto sw = std::make_unique<module::SinkWindow>(std::move(cfg), *plc);
-                    m_bridgeFwdSinks[size_t(i)] = sw.get();
-                    m_sinkWindowPtrs.push_back(sw.get());
-                    m_modules->registerModule(std::move(sw));
+                    graph.bridgeSinks[size_t(i)] = sw.get();
+                    graph.sinks.push_back(sw.get());
+                    graph.modules->registerModule(std::move(sw));
                 }
             }
         }
@@ -839,10 +907,10 @@ private:
     // stageRegister 线程安全,可直接在 server transport 线程调用;刷写由 TickDriver 做。
     void forwardBridges(bus::ServerWriteEvent const& e) {
         if (e.table != core::RegisterTable::HoldingRegister) return;
-        for (int i = 0; i < int(m_bridges.size()); ++i) {
-            auto const& b = m_bridges[size_t(i)];
+        for (int i = 0; i < int(m_graph->bridges.size()); ++i) {
+            auto const& b = m_graph->bridges[size_t(i)];
             if (b.server != e.transportId) continue;
-            auto* sink = m_bridgeFwdSinks[size_t(i)];
+            auto* sink = m_graph->bridgeSinks[size_t(i)];
             if (!sink) continue;
             int const eStart = e.startAddress;
             int const eEnd   = e.startAddress + int(e.values.size());
@@ -857,10 +925,10 @@ private:
     // 关闭转发瞬间:把该 server 桥接的整个转发写区在 PLC 侧 SinkWindow 内置 0,
     // 由TickDriver后续下发；合并窗口发送时取最新缓存，已发送批次不撤回。
     void zeroBridgeForward(std::string const& server) {
-        for (int i = 0; i < int(m_bridges.size()); ++i) {
-            auto const& b = m_bridges[size_t(i)];
+        for (int i = 0; i < int(m_graph->bridges.size()); ++i) {
+            auto const& b = m_graph->bridges[size_t(i)];
             if (b.server != server) continue;
-            auto* sink = m_bridgeFwdSinks[size_t(i)];
+            auto* sink = m_graph->bridgeSinks[size_t(i)];
             if (!sink) continue;
             for (int a = b.writeStart; a < b.writeStart + b.writeCount; ++a) {
                 sink->stageRegister(a - b.offset, 0);
@@ -880,15 +948,15 @@ public:
 private:
     void onPollRangeCompleted(bus::PollRangeCompleted const& e) {
         if (e.table != core::RegisterTable::HoldingRegister) return;
-        for (int i = 0; i < int(m_bridges.size()); ++i) {
-            auto const& b = m_bridges[size_t(i)];
+        for (int i = 0; i < int(m_graph->bridges.size()); ++i) {
+            auto const& b = m_graph->bridges[size_t(i)];
             if (b.mirrorCount <= 0 || b.plc != e.transportId) continue;
             int const offset = b.mirrorStart - e.startAddress;
             if (offset < 0
                 || offset + b.mirrorCount > int(e.values.size())) {
                 continue;
             }
-            auto const state = m_bridgeMirrorStates[size_t(i)];
+            auto const state = m_graph->mirrorStates[size_t(i)];
             {
                 std::lock_guard lock(state->mutex);
                 state->values.assign(e.values.begin() + offset,
@@ -902,12 +970,13 @@ private:
     }
 
     void scheduleBridgeMirror(int i) {
-        if (i < 0 || i >= int(m_bridges.size())) return;
-        auto const& b = m_bridges[size_t(i)];
+        if (i < 0 || i >= int(m_graph->bridges.size())) return;
+        auto const& b = m_graph->bridges[size_t(i)];
         if (b.mirrorCount <= 0) return;
         auto* server = transport(b.server);
         if (!server) return;
-        auto const state = m_bridgeMirrorStates[size_t(i)];
+        auto const state = m_graph->mirrorStates[size_t(i)];
+        auto const access = m_graph->access;
         core::RegisterWords values;
         std::uint64_t version = 0;
         {
@@ -931,12 +1000,12 @@ private:
 
         auto const submitted = server->scheduler().submitAsync(
             tag,
-            [this, i, server, batch = std::move(batch), state, version](
+            [this, i, server, batch = std::move(batch), state, access, version](
                 sched::AsyncDone done) mutable {
                 try {
                     server->writeAsync(
                         batch,
-                        [this, i, state, version,
+                        [this, i, state, access, version,
                          done = std::move(done)](
                             transport::WriteResult result) mutable {
                             bool repeat = false;
@@ -948,10 +1017,17 @@ private:
                             done(result.ok);
                             if (repeat
                                 && m_started.load(std::memory_order_acquire)
-                                && i < int(m_bridges.size())
-                                && m_bridges[size_t(i)].mirrorPolicy
-                                    == config::BridgeMirrorPolicy::AfterPoll) {
-                                scheduleBridgeMirror(i);
+                                && access->active.load(std::memory_order_acquire)) {
+                                QMetaObject::invokeMethod(&m_pump, [this, i, access] {
+                                    if (m_graph && m_graph->access == access
+                                        && i >= 0 && size_t(i) < m_graph->bridges.size()
+                                        && access->active.load(std::memory_order_acquire)
+                                        && m_started.load(std::memory_order_acquire)
+                                        && m_graph->bridges[size_t(i)].mirrorPolicy
+                                            == config::BridgeMirrorPolicy::AfterPoll) {
+                                        scheduleBridgeMirror(i);
+                                    }
+                                }, Qt::QueuedConnection);
                             }
                         });
                 } catch (...) {
@@ -971,13 +1047,13 @@ private:
 
     void mirrorBridgesPeriodically() {
         auto const now = std::chrono::steady_clock::now();
-        for (int i = 0; i < int(m_bridges.size()); ++i) {
-            auto const& b = m_bridges[size_t(i)];
+        for (int i = 0; i < int(m_graph->bridges.size()); ++i) {
+            auto const& b = m_graph->bridges[size_t(i)];
             if (b.mirrorCount <= 0
                 || b.mirrorPolicy != config::BridgeMirrorPolicy::Periodic) {
                 continue;
             }
-            auto const state = m_bridgeMirrorStates[size_t(i)];
+            auto const state = m_graph->mirrorStates[size_t(i)];
             {
                 std::lock_guard lock(state->mutex);
                 if (state->lastSubmittedAt.time_since_epoch().count() > 0
@@ -994,7 +1070,7 @@ private:
         if (m_mirrorTimer) return;
         int period = std::numeric_limits<int>::max();
         bool any = false;
-        for (auto const& b : m_bridges) {
+        for (auto const& b : m_graph->bridges) {
             if (b.mirrorCount > 0
                 && b.mirrorPolicy == config::BridgeMirrorPolicy::Periodic) {
                 any = true;
@@ -1033,7 +1109,7 @@ private:
     }
 
     config::ValidationErrors
-    registerCustomCodecs(config::ConfigSchema const& schema) {
+    registerCustomCodecs(RuntimeGraph& graph, config::ConfigSchema const& schema) {
         config::ValidationErrors errors;
         for (std::size_t i = 0; i < schema.codecs.size(); ++i) {
             auto const& cc = schema.codecs[i];
@@ -1056,18 +1132,18 @@ private:
                     }
                 }
                 if (errors.empty()) {
-                    m_codecs->registerCodec(
+                    graph.codecs->registerCodec(
                         std::make_shared<codec::EnumU16Codec>(
                             cc.id, std::move(map)));
                 }
             } else if (cc.kind == "lua") {
                 QString script = qs(cc.script);
-                if (QFileInfo(script).isRelative() && !m_configDir.isEmpty())
-                    script = QDir(m_configDir).filePath(script);
+                if (QFileInfo(script).isRelative() && !graph.configDir.isEmpty())
+                    script = QDir(graph.configDir).filePath(script);
                 std::string err;
                 auto lc = codec::LuaCodec::fromFile(cc.id, script.toStdString(), cc.arg, &err);
                 if (lc) {
-                    m_codecs->registerCodec(std::move(lc));
+                    graph.codecs->registerCodec(std::move(lc));
                 } else {
                     auto const message =
                         err.empty()
@@ -1087,7 +1163,7 @@ private:
         return errors;
     }
 
-    void buildTransports(config::ConfigSchema const& schema) {
+    void buildTransports(RuntimeGraph& graph, config::ConfigSchema const& schema) {
         for (auto const& tc : schema.transports) {
             if (tc.kind == transport::TransportKind::ModbusTcpClient) {
                 transport::ModbusTcpClientTransport::Config cfg;
@@ -1098,10 +1174,10 @@ private:
                 cfg.connectTimeoutMs     = tc.connectTimeoutMs;
                 cfg.reconnectIntervalMs  = tc.reconnectIntervalMs;
                 cfg.scheduler            = tc.scheduler;
-                m_transports.emplace(
+                graph.transports.emplace(
                     tc.id,
                     std::make_unique<transport::ModbusTcpClientTransport>(
-                        std::move(cfg), m_bus.get()));
+                        std::move(cfg), &graph.events));
             } else if (tc.kind == transport::TransportKind::ModbusTcpServer) {
                 transport::ModbusTcpServerTransport::Config cfg;
                 cfg.id                   = tc.id;
@@ -1112,10 +1188,10 @@ private:
                 cfg.reconnectIntervalMs  = tc.reconnectIntervalMs;
                 cfg.listenRanges         = tc.listenRanges;
                 cfg.scheduler            = tc.scheduler;
-                m_transports.emplace(
+                graph.transports.emplace(
                     tc.id,
                     std::make_unique<transport::ModbusTcpServerTransport>(
-                        std::move(cfg), *m_bus));
+                        std::move(cfg), graph.events));
             } else if (tc.kind == transport::TransportKind::ModbusRtu) {
                 transport::ModbusRtuTransport::Config cfg;
                 cfg.id                   = tc.id;
@@ -1131,10 +1207,10 @@ private:
                 cfg.requestTimeoutMs     = tc.requestTimeoutMs;
                 cfg.reconnectIntervalMs  = tc.reconnectIntervalMs;
                 cfg.scheduler            = tc.scheduler;
-                m_transports.emplace(
+                graph.transports.emplace(
                     tc.id,
                     std::make_unique<transport::ModbusRtuTransport>(
-                        std::move(cfg), m_bus.get()));
+                        std::move(cfg), &graph.events));
             } else if (tc.kind == transport::TransportKind::OpcUaClient) {
                 transport::OpcUaClientTransport::Config cfg;
                 cfg.id                   = tc.id;
@@ -1148,10 +1224,10 @@ private:
                 cfg.requestTimeoutMs     = tc.requestTimeoutMs;
                 cfg.reconnectIntervalMs  = tc.reconnectIntervalMs;
                 cfg.scheduler            = tc.scheduler;
-                m_transports.emplace(
+                graph.transports.emplace(
                     tc.id,
                     std::make_unique<transport::OpcUaClientTransport>(
-                        std::move(cfg), m_bus.get()));
+                        std::move(cfg), &graph.events));
             } else if (tc.kind == transport::TransportKind::MqttClient) {
                 transport::MqttClientTransport::Config cfg;
                 cfg.id                   = tc.id;
@@ -1167,10 +1243,10 @@ private:
                 cfg.requestTimeoutMs     = tc.requestTimeoutMs;
                 cfg.reconnectIntervalMs  = tc.reconnectIntervalMs;
                 cfg.scheduler            = tc.scheduler;
-                m_transports.emplace(
+                graph.transports.emplace(
                     tc.id,
                     std::make_unique<transport::MqttClientTransport>(
-                        std::move(cfg), m_bus.get()));
+                        std::move(cfg), &graph.events));
             } else if (tc.kind == transport::TransportKind::MqttPahoClient) {
                 transport::MqttPahoTransport::Config cfg;
                 cfg.id                   = tc.id;
@@ -1186,10 +1262,10 @@ private:
                 cfg.requestTimeoutMs     = tc.requestTimeoutMs;
                 cfg.reconnectIntervalMs  = tc.reconnectIntervalMs;
                 cfg.scheduler            = tc.scheduler;
-                m_transports.emplace(
+                graph.transports.emplace(
                     tc.id,
                     std::make_unique<transport::MqttPahoTransport>(
-                        std::move(cfg), m_bus.get()));
+                        std::move(cfg), &graph.events));
             } else if (tc.kind == transport::TransportKind::S7Client) {
                 transport::S7ClientTransport::Config cfg;
                 cfg.id                   = tc.id;
@@ -1201,18 +1277,19 @@ private:
                 cfg.requestTimeoutMs     = tc.requestTimeoutMs;
                 cfg.reconnectIntervalMs  = tc.reconnectIntervalMs;
                 cfg.scheduler            = tc.scheduler;
-                m_transports.emplace(
+                graph.transports.emplace(
                     tc.id,
                     std::make_unique<transport::S7ClientTransport>(
-                        std::move(cfg), m_bus.get()));
+                        std::move(cfg), &graph.events));
             }
         }
     }
 
     using DpById = std::map<std::string, std::shared_ptr<dp::Datapoint>>;
 
-    std::function<void(bus::WriteCompleted const&)> writeFeedback() {
-        return [this](bus::WriteCompleted const& result) {
+    std::function<void(bus::WriteCompleted const&)> writeFeedback(RuntimeGraph& graph) {
+        return [this, access = graph.access](bus::WriteCompleted const& result) {
+            if (!access->active.load(std::memory_order_acquire)) return;
             if (result.kind != sched::ResultKind::Ok
                 && result.kind != sched::ResultKind::Superseded) {
                 m_logger->logf(log::LogLevel::Warn, "command", result.moduleId,
@@ -1223,18 +1300,18 @@ private:
                      {"count", std::int64_t(result.batch.values.size())},
                      {"result", std::int64_t(result.kind)}});
             }
-            QMetaObject::invokeMethod(&m_pump, [this, result] {
-                m_bus->publish(result);
+            QMetaObject::invokeMethod(&m_pump, [this, access, result] {
+                if (access->active.load(std::memory_order_acquire)) m_bus->publish(result);
             }, Qt::QueuedConnection);
         };
     }
 
-    void buildSinkWindows(config::ConfigSchema const& schema) {
+    void buildSinkWindows(RuntimeGraph& graph, config::ConfigSchema const& schema) {
         for (auto const& sc : schema.sinkWindows) {
-            auto* t = transport(sc.transport);
+            auto* t = graph.findTransport(sc.transport);
             if (!t) continue;
             module::SinkWindow::Config cfg;
-            cfg.onResult = writeFeedback();
+            cfg.onResult = writeFeedback(graph);
             cfg.moduleId          = sc.moduleId;
             cfg.table             = tableFromString(qs(sc.table));
             cfg.startAddress      = sc.startAddress;
@@ -1246,14 +1323,14 @@ private:
             cfg.initial           = sc.initial;
             auto sw = std::make_unique<module::SinkWindow>(std::move(cfg), *t);
             auto* raw = sw.get();
-            m_modules->registerModule(std::move(sw));
-            m_sinkWindowPtrs.push_back(raw);
+            graph.modules->registerModule(std::move(sw));
+            graph.sinks.push_back(raw);
         }
     }
 
-    void buildHeartbeats(config::ConfigSchema const& schema) {
+    void buildHeartbeats(RuntimeGraph& graph, config::ConfigSchema const& schema) {
         for (auto const& hc : schema.heartbeats) {
-            auto* t = transport(hc.transport);
+            auto* t = graph.findTransport(hc.transport);
             if (!t) continue;
             module::Heartbeat::Config cfg;
             cfg.moduleId = hc.moduleId;
@@ -1262,29 +1339,29 @@ private:
             cfg.values   = hc.values;
             cfg.periodMs = hc.periodMs;
             cfg.priority = hc.priority;
-            m_modules->registerModule(
+            graph.modules->registerModule(
                 std::make_unique<module::Heartbeat>(std::move(cfg), *t));
         }
     }
 
-    void buildAckWatches(config::ConfigSchema const& schema) {
+    void buildAckWatches(RuntimeGraph& graph, config::ConfigSchema const& schema) {
         for (auto const& ac : schema.ackWatches) {
             module::AckWatch::Config cfg;
             cfg.moduleId  = ac.moduleId;
             cfg.dpId      = ac.dp;
             cfg.expected  = ac.expected;
             cfg.timeoutMs = ac.timeoutMs;
-            m_modules->registerModule(
-                std::make_unique<module::AckWatch>(std::move(cfg), *m_bus));
+            graph.modules->registerModule(
+                std::make_unique<module::AckWatch>(std::move(cfg), graph.events));
         }
     }
 
-    void buildCommands(config::ConfigSchema const& schema) {
+    void buildCommands(RuntimeGraph& graph, config::ConfigSchema const& schema) {
         for (auto const& cc : schema.commands) {
-            auto* t = transport(cc.transport);
+            auto* t = graph.findTransport(cc.transport);
             if (!t) continue;
             module::Command::Config cfg;
-            cfg.onResult = writeFeedback();
+            cfg.onResult = writeFeedback(graph);
             cfg.moduleId      = cc.moduleId;
             cfg.priority      = cc.priority;
             cfg.interruptable = cc.interruptable;
@@ -1295,21 +1372,21 @@ private:
                 e.value   = w.value;
                 cfg.writes.push_back(e);
             }
-            m_modules->registerModule(
+            graph.modules->registerModule(
                 std::make_unique<module::Command>(std::move(cfg), *t));
         }
     }
 
-    DpById buildDatapoints(config::ConfigSchema const& schema) {
+    DpById buildDatapoints(RuntimeGraph& graph, config::ConfigSchema const& schema) {
         DpById out;
         for (auto const& dc : schema.datapoints) {
             std::shared_ptr<codec::Codec> sourceCodec;
             if (dc.hasSource) {
                 if (!dc.source.codec.empty()) {
-                    sourceCodec = m_codecs->find(dc.source.codec);
+                    sourceCodec = graph.codecs->find(dc.source.codec);
                 }
                 if (!sourceCodec) {
-                    sourceCodec = m_codecs->find(
+                    sourceCodec = graph.codecs->find(
                         codec::BuiltinScalarCodec::idFor(dc.type));
                 }
             }
@@ -1321,7 +1398,7 @@ private:
             if (dc.hasSource) spec.source = makePortRef(dc.source, sourceCodec);
             if (dc.hasSink) {
                 spec.sink = makePortRef(dc.sink,
-                    m_codecs->find(codec::BuiltinScalarCodec::idFor(dc.type)));
+                    graph.codecs->find(codec::BuiltinScalarCodec::idFor(dc.type)));
             }
             spec.uiBinding  = dc.ui;
             spec.persistTag = dc.persist;
@@ -1331,9 +1408,9 @@ private:
                 datapoint->setDisconnectValue(
                     makeDisconnectValue(dc.type, dc.disconnectValue));
             }
-            m_dps->registerDp(datapoint);
+            graph.dps->registerDp(datapoint);
             out.emplace(dc.id, datapoint);
-            m_datapointById.emplace(dc.id, datapoint);
+            graph.datapointById.emplace(dc.id, datapoint);
 
             // Auto-publish DpChanged on every value change so plugins /
             // database / dashboard subscribers don't need to poll. The model is
@@ -1341,13 +1418,23 @@ private:
             // preserve the old queued-signal semantics: setValue runs on a
             // transport worker thread, DpChanged is published on the bus thread.
             std::weak_ptr<dp::Datapoint> weak = datapoint;
-            datapoint->setOnValueChanged([this, weak] {
-                QMetaObject::invokeMethod(&m_pump, [this, weak] {
+            auto access = graph.access;
+            datapoint->setOnValueChanged([this, weak, access] {
+                std::lock_guard lock(access->mutex);
+                if (!access->active.load(std::memory_order_acquire)) return;
+                QMetaObject::invokeMethod(&m_pump, [this, weak, access] {
+                    RuntimeGraph* runtime;
+                    {
+                        std::lock_guard lock(access->mutex);
+                        if (!access->active.load(std::memory_order_acquire)) return;
+                        runtime = access->graph;
+                    }
                     auto sp = weak.lock();
                     if (!sp) return;
                     auto const snap = sp->snapshot();
-                    m_bus->publish(bus::DpChanged{
-                        sp->id(), snap.value, snap.timestamp});
+                    bus::DpChanged const event{sp->id(), snap.value, snap.timestamp};
+                    runtime->events.publish(event);
+                    if (access->active.load(std::memory_order_acquire)) m_bus->publish(event);
                 }, Qt::QueuedConnection);
             });
 
@@ -1360,14 +1447,16 @@ private:
                 && datapoint->sink().has_value()
                 && !datapoint->sink()->window.empty()) {
                 std::string const windowId = datapoint->sink()->window;
-                datapoint->setWriter([this, weak, windowId](core::dp::Value const& v) {
+                datapoint->setWriter([access, weak, windowId](core::dp::Value const& v) {
                     auto sp = weak.lock();
                     if (!sp || !sp->sink().has_value()) return;
                     auto sink = *sp->sink();
                     if (!sink.codec) return;
                     auto encoded = sink.codec->encode(v, sink);
                     if (encoded.empty()) return;
-                    for (auto* sw : m_sinkWindowPtrs) {
+                    std::lock_guard lock(access->mutex);
+                    if (!access->graph || !access->writable) return;
+                    for (auto* sw : access->graph->sinks) {
                         if (sw->id() != windowId) continue;
                         for (int i = 0; i < encoded.size(); ++i) {
                             quint16 mask = (sink.bit.has_value() && i == 0)
@@ -1384,10 +1473,10 @@ private:
         return out;
     }
 
-    void buildPollRanges(config::ConfigSchema const& schema,
+    void buildPollRanges(RuntimeGraph& graph, config::ConfigSchema const& schema,
                           DpById const&                byId) {
         for (auto const& pc : schema.pollRanges) {
-            auto* t = transport(pc.transport);
+            auto* t = graph.findTransport(pc.transport);
             if (!t) continue;
             transport::ReadRequest req;
             req.table        = tableFromString(qs(pc.table));
@@ -1395,16 +1484,16 @@ private:
             req.count        = pc.count;
 
             auto poll = std::make_unique<module::PollRange>(
-                pc.moduleId, *t, req, pc.periodMs, pc.priority, m_bus.get());
-            wireBindings(*poll, schema, byId, pc.transport, req);
+                pc.moduleId, *t, req, pc.periodMs, pc.priority, &graph.events);
+            wireBindings(graph, *poll, schema, byId, pc.transport, req);
 
             auto* raw = poll.get();
-            m_modules->registerModule(std::move(poll));
-            m_pollRangePtrs.push_back(raw);
+            graph.modules->registerModule(std::move(poll));
+            graph.polls.push_back(raw);
         }
     }
 
-    void wireBindings(module::PollRange&            poll,
+    void wireBindings(RuntimeGraph& graph, module::PollRange&            poll,
                        config::ConfigSchema const&    schema,
                        DpById const&                   byId,
                        std::string const&              transportId,
@@ -1419,7 +1508,7 @@ private:
             auto itDp = byId.find(dc.id);
             if (itDp == byId.end()) continue;
 
-            auto codec = m_codecs->find(dc.source.codec.empty()
+            auto codec = graph.codecs->find(dc.source.codec.empty()
                 ? codec::BuiltinScalarCodec::idFor(dc.type)
                 : dc.source.codec);
             if (!codec) continue;
@@ -1441,33 +1530,18 @@ private:
     // changes pushed on a transport worker thread are published on this (GUI)
     // thread — the semantics the old QObject EventBus provided.
     QObject                                                     m_pump;
-    QString                                                     m_configDir;
     std::unique_ptr<log::Logger>                                m_logger;
 #ifdef CORE_HAS_QML
     std::unique_ptr<qml::LogBridge>                             m_logBridge;
 #endif
     std::unique_ptr<bus::EventBus>                              m_bus;
-    std::unique_ptr<codec::CodecRegistry>                       m_codecs;
-    std::unique_ptr<dp::DatapointRegistry>                      m_dps;
-    std::unique_ptr<module::ModuleRegistry>                     m_modules;
-    std::unique_ptr<plugin::PluginRegistry>                     m_plugins;
-    std::unique_ptr<plugin::PortRegistry>                       m_ports;
-    std::map<std::string, std::unique_ptr<transport::Transport>> m_transports;
-    std::vector<std::thread>                                    m_connectThreads;
+    std::unique_ptr<RuntimeGraph>                               m_graph;
+    std::vector<std::jthread>                                    m_connectThreads;
     mutable std::recursive_mutex                                m_lifecycleMutex;
     std::atomic_bool                                            m_started{false};
     std::atomic_bool                                            m_reloadInProgress{false};
     bool                                                        m_configLoaded = false;
-    std::optional<config::ConfigSchema>                          m_activeSchema;
-    std::string                                                 m_activeConfigPath;
     std::uint64_t                                               m_datapointGeneration = 0;
-    std::vector<module::PollRange*>                             m_pollRangePtrs;
-    std::vector<module::SinkWindow*>                            m_sinkWindowPtrs;
-    std::map<std::string, std::shared_ptr<dp::Datapoint>>      m_datapointById;
-    std::vector<config::RouteConfig>                            m_routes;
-    std::vector<config::BridgeConfig>                           m_bridges;
-    std::vector<std::shared_ptr<BridgeMirrorState>>              m_bridgeMirrorStates;
-    std::vector<module::SinkWindow*>                            m_bridgeFwdSinks;
     mutable std::mutex                                          m_forwardMtx;
     std::unordered_map<std::string, bool>                       m_forwardEnabled;   // server id → 转发使能(默认 true)
     mutable std::mutex                                          m_snapshotMutex;

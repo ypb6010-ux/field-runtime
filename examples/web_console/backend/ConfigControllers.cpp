@@ -143,8 +143,8 @@ std::optional<std::string> validateTransport(Json::Value const& j,
         if (!intIn(params, "port", 502, 1, 65535, unused)) {
             return "Modbus port must be in 1..65535";
         }
-        if (!intIn(params, "slave_id", 1, 0, 247, unused)) {
-            return "Modbus slave_id must be in 0..247";
+        if (!intIn(params, "slave_id", 1, 0, 255, unused)) {
+            return "Modbus TCP slave_id must be in 0..255";
         }
     } else if (kind == "s7_client") {
         auto const host = s(params, "host");
@@ -222,7 +222,8 @@ std::optional<std::string> validateTransport(Json::Value const& j,
         }
         for (auto const& bound :
              std::vector<std::tuple<char const*, int, int, int>>{
-                 {"max_inflight", schedulerKind == "serial" ? 1 : 4, 1, 1024},
+                 {"max_inflight", kind == "modbus_tcp_client" || schedulerKind == "serial" ? 1 : 4,
+                  1, kind == "modbus_tcp_client" ? 1 : 1024},
                  {"max_queue_depth", 256, 1, 100000},
                  {"inter_request_gap_ms", 0, 0, 60000},
                  {"starvation_guard_ms", 5000, 0, 3600000}}) {
@@ -534,9 +535,9 @@ public:
                             callback(
                                 false,
                                 0,
-                                "无法启动连接探测: "
-                                    + std::string(error.what()));
+                                "无法启动连接探测");
                         }
+                        LOG_ERROR << "connection probe startup failed: " << error.what();
                     } catch (...) {
                         m_active.fetch_sub(1, std::memory_order_acq_rel);
                         auto& callback =
@@ -576,7 +577,7 @@ void registerListGetDelete(std::string const& table,
     app().registerHandler(base,
         [table](HttpRequestPtr const&, std::function<void(HttpResponsePtr const&)>&& cb) {
             try { cb(ok(resultToArray(db()->execSqlSync("SELECT * FROM " + table)))); }
-            catch (DrogonDbException const& e) { cb(fail(4000, e.base().what(), k500InternalServerError)); }
+            catch (DrogonDbException const& e) { cb(internalError(e.base().what())); }
         }, {Get});
 
     if (!withDelete) return;
@@ -587,7 +588,7 @@ void registerListGetDelete(std::string const& table,
                 auto r = db()->execSqlSync("SELECT * FROM " + table + " WHERE " + idCol + "=$1", id);
                 if (r.empty()) { cb(fail(1404, "not found", k404NotFound)); return; }
                 cb(ok(rowToJson(r[0])));
-            } catch (DrogonDbException const& e) { cb(fail(4000, e.base().what(), k500InternalServerError)); }
+            } catch (DrogonDbException const& e) { cb(internalError(e.base().what())); }
         }, {Get});
 
     app().registerHandler(base + "/{id}",
@@ -601,7 +602,7 @@ void registerListGetDelete(std::string const& table,
                     return;
                 }
                 cb(ok());
-            } catch (DrogonDbException const& e) { cb(fail(4000, e.base().what(), k500InternalServerError)); }
+            } catch (DrogonDbException const& e) { cb(internalError(e.base().what())); }
         }, {Delete});
 }
 
@@ -613,8 +614,8 @@ void post(std::string const& path, Fn&& fn) {
             auto j = req->getJsonObject();
             if (!j) { cb(fail(1001, "invalid JSON body")); return; }
             try { fn(*j, std::move(cb)); }
-            catch (DrogonDbException const& e) { cb(fail(4000, e.base().what(), k500InternalServerError)); }
-            catch (std::exception const& e) { cb(fail(1001, e.what())); }
+            catch (DrogonDbException const& e) { cb(internalError(e.base().what())); }
+            catch (std::exception const& e) { cb(internalError(e.what())); }
         }, {Post});
 }
 
@@ -627,8 +628,8 @@ void put(std::string const& path, Fn&& fn) {
             auto j = req->getJsonObject();
             if (!j) { cb(fail(1001, "invalid JSON body")); return; }
             try { fn(id, *j, std::move(cb)); }
-            catch (DrogonDbException const& e) { cb(fail(4000, e.base().what(), k500InternalServerError)); }
-            catch (std::exception const& e) { cb(fail(1001, e.what())); }
+            catch (DrogonDbException const& e) { cb(internalError(e.base().what())); }
+            catch (std::exception const& e) { cb(internalError(e.what())); }
         }, {Put});
 }
 
@@ -669,7 +670,7 @@ HttpResponsePtr kindsResponse() {
 
     { Json::Value p; p["host"] = field("string","Host",Json::Value("127.0.0.1"));
       p["port"] = field("int","Port",Json::Value(502), true, 1, 65535);
-      p["slave_id"] = field("int","Slave ID",Json::Value(1), true, 0, 247);
+      p["slave_id"] = field("int","Unit ID",Json::Value(1), true, 0, 255);
       addTimeouts(p);
       kind("modbus_tcp_client","Modbus TCP", p); }
     { Json::Value p; p["endpoint_url"] = field("string","Endpoint",Json::Value("opc.tcp://127.0.0.1:4840"));
@@ -781,10 +782,7 @@ void registerConfigControllers() {
                 }
                 cb(ok());
             } catch (DrogonDbException const& error) {
-                cb(fail(
-                    4000,
-                    error.base().what(),
-                    k500InternalServerError));
+                cb(internalError(error.base().what()));
             }
         },
         {Delete});
@@ -817,10 +815,7 @@ void registerConfigControllers() {
                 }
                 cb(ok());
             } catch (DrogonDbException const& error) {
-                cb(fail(
-                    4000,
-                    error.base().what(),
-                    k500InternalServerError));
+                cb(internalError(error.base().what()));
             }
         },
         {Delete});
@@ -851,10 +846,7 @@ void registerConfigControllers() {
                 }
                 cb(ok());
             } catch (DrogonDbException const& error) {
-                cb(fail(
-                    4000,
-                    error.base().what(),
-                    k500InternalServerError));
+                cb(internalError(error.base().what()));
             }
         },
         {Delete});

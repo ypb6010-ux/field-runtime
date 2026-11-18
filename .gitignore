@@ -10,6 +10,7 @@ CMakeUserPresets.json
 examples/web_console/docs/_make_src/
 
 # Runtime / test artifacts
+__pycache__/
 *.log
 *.db
 *.db-shm

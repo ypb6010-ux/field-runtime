@@ -5,6 +5,8 @@
 #include <cstdint>
 #include <string>
 
+#include "core/core_global.h"
+
 namespace core::control {
 
 enum class PolicyMode {
@@ -35,7 +37,7 @@ struct ControlAddress {
     std::int64_t width = 1;
     std::uint64_t mask = ~std::uint64_t{0};
 
-    bool conflictsWith(ControlAddress const& other) const;
+    CORE_EXPORT bool conflictsWith(ControlAddress const& other) const;
 };
 
 struct ControlTarget {
@@ -44,7 +46,7 @@ struct ControlTarget {
     std::string routeId;
     ControlAddress address;
 
-    bool conflictsWith(ControlTarget const& other) const;
+    CORE_EXPORT bool conflictsWith(ControlTarget const& other) const;
 };
 
 struct ControlPolicy {

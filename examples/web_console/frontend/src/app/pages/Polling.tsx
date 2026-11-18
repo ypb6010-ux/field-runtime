@@ -1,3 +1,4 @@
+import { useMutationGate } from "../useMutationGate";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { toast } from "sonner";
 import { AlertCircle, Loader2, Pause, Pencil, Play, Plus, RefreshCw, Trash2 } from "lucide-react";
@@ -92,6 +93,7 @@ function toBody(form: Form) {
 }
 
 export function Polling({ canWrite = true, onDraftIncrement }: { canWrite?: boolean; onDraftIncrement?: () => void }) {
+  const mutation = useMutationGate();
   const [rows, setRows] = useState<PollTask[]>([]);
   const [transports, setTransports] = useState<TransportRow[]>([]);
   const [loading, setLoading] = useState(true);
@@ -197,6 +199,7 @@ export function Polling({ canWrite = true, onDraftIncrement }: { canWrite?: bool
       toast.error("轮询周期必须为 1..86400000 ms");
       return;
     }
+    if (!canWrite || !mutation.start()) return;
     try {
       if (drawer.mode === "create") await apiPost("/poll_ranges", toBody(form));
       else await apiPut(`/poll_ranges/${encodeURIComponent(form.id)}`, toBody(form));
@@ -207,6 +210,7 @@ export function Polling({ canWrite = true, onDraftIncrement }: { canWrite?: bool
     } catch (e) {
       toast.error(e instanceof Error ? e.message : "保存失败");
     }
+    finally { mutation.finish(); }
   }
 
   async function toggleTask(row: PollTask) {
@@ -219,6 +223,7 @@ export function Polling({ canWrite = true, onDraftIncrement }: { canWrite?: bool
       period_ms: row.periodMs,
       enabled: !row.enabled,
     };
+    if (!canWrite || !mutation.start()) return;
     try {
       await apiPut(`/poll_ranges/${encodeURIComponent(row.id)}`, toBody(next));
       draft();
@@ -227,10 +232,12 @@ export function Polling({ canWrite = true, onDraftIncrement }: { canWrite?: bool
     } catch (e) {
       toast.error(e instanceof Error ? e.message : "操作失败");
     }
+    finally { mutation.finish(); }
   }
 
   async function doDelete() {
     if (!del) return;
+    if (!canWrite || !mutation.start()) return;
     try {
       await apiDelete(`/poll_ranges/${encodeURIComponent(del.id)}`);
       setDel(null);
@@ -240,6 +247,7 @@ export function Polling({ canWrite = true, onDraftIncrement }: { canWrite?: bool
     } catch (e) {
       toast.error(e instanceof Error ? e.message : "删除失败");
     }
+    finally { mutation.finish(); }
   }
 
   return (
@@ -315,7 +323,7 @@ export function Polling({ canWrite = true, onDraftIncrement }: { canWrite?: bool
                     <TableCell><Badge variant="outline" className={STATUS_META[r.status].cls}>{STATUS_META[r.status].label}</Badge></TableCell>
                     <TableCell className="text-right">
                       <div className="flex justify-end gap-1">
-                        <Button variant="ghost" size="icon" className="size-7" title={r.enabled ? "在草稿中禁用" : "在草稿中启用"} disabled={!canWrite} onClick={() => toggleTask(r)}>{r.enabled ? <Pause className="size-3.5" /> : <Play className="size-3.5" />}</Button>
+                        <Button variant="ghost" size="icon" className="size-7" title={r.enabled ? "在草稿中禁用" : "在草稿中启用"} disabled={mutation.busy || !canWrite} onClick={() => toggleTask(r)}>{r.enabled ? <Pause className="size-3.5" /> : <Play className="size-3.5" />}</Button>
                         <Button variant="ghost" size="icon" className="size-7" title="编辑" disabled={!canWrite} onClick={() => openEdit(r)}><Pencil className="size-3.5" /></Button>
                         <Button variant="ghost" size="icon" className="size-7 text-red-600" title="删除" disabled={!canWrite} onClick={() => setDel(r)}><Trash2 className="size-3.5" /></Button>
                       </div>
@@ -367,7 +375,7 @@ export function Polling({ canWrite = true, onDraftIncrement }: { canWrite?: bool
           </div>
           <SheetFooter className="flex-row justify-end gap-2">
             <Button variant="outline" onClick={() => setDrawer((d) => ({ ...d, open: false }))}>取消</Button>
-            <Button onClick={save} disabled={!form.id || !form.transport_id || form.count < 1 || form.period_ms < 1}>保存草稿</Button>
+            <Button onClick={save} disabled={mutation.busy || !form.id || !form.transport_id || form.count < 1 || form.period_ms < 1}>保存草稿</Button>
           </SheetFooter>
         </SheetContent>
       </Sheet>
@@ -380,7 +388,7 @@ export function Polling({ canWrite = true, onDraftIncrement }: { canWrite?: bool
           </DialogHeader>
           <DialogFooter>
             <Button variant="outline" onClick={() => setDel(null)}>取消</Button>
-            <Button variant="destructive" onClick={doDelete}>确认删除</Button>
+            <Button disabled={mutation.busy} variant="destructive" onClick={doDelete}>确认删除</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>

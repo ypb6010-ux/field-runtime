@@ -29,8 +29,11 @@ namespace core::codec {
 //
 // PIMPL keeps sol2 / Lua out of this public header, so consumers of Core need
 // neither. Instances own one `sol::state` and are safe to share between
-// datapoints — decode/encode are serialized by an internal mutex. When the
-// library is built without Lua (CORE_BUILD_LUA=OFF), `fromFile` returns nullptr.
+// datapoints — decode/encode are serialized by an internal mutex. Script
+// initialization and calls have an instruction, time and allocation budget.
+// Lua code cannot install finalizers or catch and suppress a budget error.
+// Precompiled chunks remain supported and must come from a trusted source.
+// When built without Lua (CORE_BUILD_LUA=OFF), `fromFile` returns nullptr.
 class CORE_EXPORT LuaCodec : public Codec {
 public:
     // Load the UTF-8 `scriptPath` and bind its decode/encode. `arg` is an opaque selector

@@ -27,6 +27,7 @@
 #include "core/transport/RegisterTableQt.h"
 
 #include "QtThreadInvoke.h"
+#include "QtConnectionState.h"
 #include "TransportStatusTracker.h"
 
 namespace core::transport {
@@ -105,6 +106,7 @@ public:
             statusTracker.update(
                 effective,
                 effective == ConnectionState::Error ? error : std::string{});
+            state.markReported();
             if (!busPtr) return;
             if (effective == ConnectionState::Connected
                 && prev != ConnectionState::Connected) {
@@ -123,6 +125,7 @@ public:
             auto const message = server->errorString().toStdString();
             setLastError(message);
             statusTracker.update(ConnectionState::Error, message);
+            state.markReported();
             if (busPtr && prev == ConnectionState::Connected) {
                 busPtr->publish(bus::TransportEvent{
                     cfg.id, bus::TransportEventKind::Disconnected, message});
@@ -131,6 +134,7 @@ public:
         QObject::connect(server, &QModbusTcpServer::dataWritten,
                          server, [this](QModbusDataUnit::RegisterType table,
                                          int address, int size) {
+            if (localWriteDepth != 0 || !busPtr) return;
             core::RegisterWords values;
             values.reserve(size);
             for (int i = 0; i < size; ++i) {
@@ -254,13 +258,15 @@ public:
 
     Config                                            cfg;
     bus::EventBus*                                    busPtr;
+    // Accessed only on the server thread; Qt emits dataWritten from setData().
+    int localWriteDepth = 0;
     detail::TransportStatusTracker                    statusTracker;
     std::unique_ptr<sched::SerialScheduler>            scheduler;
     QThread*                                           thread = nullptr;
     QModbusTcpServer*                                  server = nullptr;
     QTimer*                                            reconnectTimer = nullptr;
     std::atomic<bool>                                  autoReconnect{false};
-    std::atomic<ConnectionState>                       state{ConnectionState::Disconnected};
+    detail::QtConnectionState                         state;
     mutable std::mutex                                 errorMutex;
     std::string                                        lastError;
     mutable std::mutex                                 peersMutex;
@@ -324,58 +330,75 @@ bool applyListenConfig(QModbusTcpServer*                       server,
 
 std::expected<void, std::string>
 ModbusTcpServerTransport::connect() {
+    return connect(std::stop_token{});
+}
+
+std::expected<void, std::string>
+ModbusTcpServerTransport::connect(std::stop_token cancel) {
     if (QThread::currentThread() == m_impl->server->thread()) {
         return std::unexpected(
             std::string("connect() cannot block the Modbus TCP server thread"));
     }
-    if (state() == ConnectionState::Connected) {
-        armReconnectIfConfigured();
-        return {};
-    }
-    m_impl->setLastError({});
-    m_impl->state.store(ConnectionState::Connecting,
-                        std::memory_order_release);
-    m_impl->statusTracker.update(ConnectionState::Connecting);
-    bool ok = false;
-    detail::invokeBlocking(m_impl->server, [this, &ok] {
-        ok = applyListenConfig(m_impl->server, m_impl->cfg);
+    std::unique_lock attempt(m_impl->state.attemptMutex, std::try_to_lock);
+    if (!attempt) return std::unexpected("connection already in progress");
+    if (cancel.stop_requested()) return std::unexpected("connection cancelled");
+    if (state() == ConnectionState::Connected) return {};
+
+    auto const deadline = detail::QtConnectionState::Clock::now()
+                        + std::chrono::milliseconds(2000);
+    auto const pending = std::make_shared<std::atomic_bool>(true);
+    auto const started = std::make_shared<std::atomic_bool>(false);
+    if (!detail::invokeQueued(m_impl->server, [this, pending, started, cancel, deadline] {
+        if (!pending->load(std::memory_order_acquire) || cancel.stop_requested()
+            || detail::QtConnectionState::Clock::now() >= deadline) return;
+        m_impl->setLastError({});
+        m_impl->state.store(ConnectionState::Connecting, std::memory_order_release);
+        m_impl->statusTracker.update(ConnectionState::Connecting);
+        m_impl->state.markReported();
+        started->store(true, std::memory_order_release);
+        bool const ok = applyListenConfig(m_impl->server, m_impl->cfg);
         if (!ok) {
-            m_impl->setLastError(
-                m_impl->server->errorString().toStdString());
+            auto message = m_impl->server->errorString().toStdString();
+            if (message.empty()) message = "connectDevice() returned false";
+            m_impl->setLastError(message);
+            m_impl->state.store(ConnectionState::Error, std::memory_order_release);
+            m_impl->statusTracker.update(ConnectionState::Error, std::move(message));
+            m_impl->state.markReported();
         }
-    });
-    if (!ok) {
-        armReconnectIfConfigured();
-        auto const error = m_impl->getLastError();
-        auto const message = error.empty()
-            ? std::string("connectDevice() returned false")
-            : error;
-        m_impl->state.store(ConnectionState::Error,
-                            std::memory_order_release);
+    })) {
+        auto const message = "connection dispatch failed";
+        m_impl->state.store(ConnectionState::Error, std::memory_order_release);
         m_impl->statusTracker.update(ConnectionState::Error, message);
+        m_impl->state.markReported();
         return std::unexpected(message);
     }
 
-    auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-    while (std::chrono::steady_clock::now() < deadline) {
-        auto s = state();
-        if (s == ConnectionState::Connected) {
-            armReconnectIfConfigured();
-            return {};
-        }
-        if (s == ConnectionState::Error) {
-            armReconnectIfConfigured();
-            return std::unexpected(m_impl->getLastError());
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    auto const observed = m_impl->state.waitUntil(cancel, deadline, [started](ConnectionState state) {
+        return started->load(std::memory_order_acquire) && detail::connectFinished(state);
+    });
+    pending->store(false, std::memory_order_release);
+    if (cancel.stop_requested()) {
+        detail::invokeQueued(m_impl->server, [this] { disconnect(); });
+        return std::unexpected("connection cancelled");
+    }
+    if (!observed) {
+        // Cancel the underlying attempt on its owning thread before a later
+        // connect/auto-reconnect can start. No waiter or stack data is captured.
+        detail::invokeQueued(m_impl->server, [this] {
+            m_impl->server->disconnectDevice();
+            auto const message = "connection timed out";
+            m_impl->setLastError(message);
+            m_impl->state.store(ConnectionState::Error, std::memory_order_release);
+            m_impl->statusTracker.update(ConnectionState::Error, message);
+            m_impl->state.markReported();
+        });
     }
     armReconnectIfConfigured();
-    auto const error = m_impl->getLastError();
-    auto const message =
-        error.empty() ? std::string("listen timeout") : error;
-    m_impl->state.store(ConnectionState::Error, std::memory_order_release);
-    m_impl->statusTracker.update(ConnectionState::Error, message);
-    return std::unexpected(message);
+    if (observed == ConnectionState::Connected) return {};
+    if (!observed) return std::unexpected("connection timed out");
+    auto message = m_impl->getLastError();
+    if (message.empty()) message = "connectDevice() returned false";
+    return std::unexpected(std::move(message));
 }
 
 void ModbusTcpServerTransport::disconnect() {
@@ -388,6 +411,7 @@ void ModbusTcpServerTransport::disconnect() {
     m_impl->state.store(ConnectionState::Disconnected,
                         std::memory_order_release);
     m_impl->statusTracker.update(ConnectionState::Disconnected);
+    m_impl->state.markReported();
 }
 
 void ModbusTcpServerTransport::armReconnectIfConfigured() {
@@ -398,7 +422,8 @@ void ModbusTcpServerTransport::armReconnectIfConfigured() {
     auto* impl = m_impl.get();
     int const intervalMs = m_impl->cfg.reconnectIntervalMs;
 
-    detail::invokeBlocking(m_impl->server, [impl, intervalMs] {
+    detail::invokeQueued(m_impl->server, [impl, intervalMs] {
+        if (!impl->autoReconnect.load(std::memory_order_acquire)) return;
         if (impl->reconnectTimer) {
             if (!impl->reconnectTimer->isActive()) {
                 impl->reconnectTimer->start();
@@ -422,9 +447,9 @@ void ModbusTcpServerTransport::armReconnectIfConfigured() {
 }
 
 ReadResult ModbusTcpServerTransport::read(ReadRequest const& req) {
-    ReadResult result;
-    result.startAddress = req.startAddress;
-    detail::invokeBlocking(m_impl->server, [this, req, &result] {
+    auto result = detail::callBefore<ReadResult>(
+        m_impl->server, QDeadlineTimer(2000, Qt::PreciseTimer), [this, req](ReadResult& result) {
+        result.startAddress = req.startAddress;
         core::RegisterWords out;
         out.reserve(req.count);
         for (int i = 0; i < req.count; ++i) {
@@ -439,12 +464,21 @@ ReadResult ModbusTcpServerTransport::read(ReadRequest const& req) {
         result.ok     = true;
         result.values = std::move(out);
     });
-    return result;
+    if (result) return std::move(*result);
+    ReadResult timeout;
+    timeout.startAddress = req.startAddress;
+    timeout.errorMessage = "Modbus server read dispatch timeout";
+    return timeout;
 }
 
 WriteResult ModbusTcpServerTransport::writeBatch(WriteBatch const& batch) {
-    WriteResult result;
-    detail::invokeBlocking(m_impl->server, [this, batch, &result] {
+    auto result = detail::callBefore<WriteResult>(
+        m_impl->server, QDeadlineTimer(2000, Qt::PreciseTimer), [this, batch](WriteResult& result) {
+        struct LocalWrite {
+            int& depth;
+            explicit LocalWrite(int& d) : depth(d) { ++depth; }
+            ~LocalWrite() { --depth; }
+        } guard(m_impl->localWriteDepth);
         for (int i = 0; i < batch.values.size(); ++i) {
             if (!m_impl->server->setData(core::toQModbus(batch.table),
                                           batch.startAddress + i,
@@ -456,7 +490,8 @@ WriteResult ModbusTcpServerTransport::writeBatch(WriteBatch const& batch) {
         }
         result.ok = true;
     });
-    return result;
+    if (result) return std::move(*result);
+    return {false, "Modbus server write dispatch timeout"};
 }
 
 } // namespace core::transport

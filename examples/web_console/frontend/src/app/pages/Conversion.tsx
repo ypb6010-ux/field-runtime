@@ -1,3 +1,4 @@
+import { useMutationGate } from "../useMutationGate";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { toast } from "sonner";
 import { AlertCircle, Loader2, Pause, Pencil, Play, Plus, RefreshCw, Trash2 } from "lucide-react";
@@ -143,6 +144,7 @@ function scaleFromText(text: string) {
 }
 
 export function Conversion({ canWrite = true }: { canWrite?: boolean }) {
+  const mutation = useMutationGate();
   const [rows, setRows] = useState<ConversionRule[]>([]);
   const [transports, setTransports] = useState<TransportRow[]>([]);
   const [datapoints, setDatapoints] = useState<DatapointRow[]>([]);
@@ -302,6 +304,7 @@ export function Conversion({ canWrite = true }: { canWrite?: boolean }) {
       toast.error("周期必须是 100..86400000 毫秒");
       return;
     }
+    if (!canWrite || !mutation.start()) return;
     try {
       if (drawer.mode === "edit") {
         await apiPut(`/conversions/${encodeURIComponent(form.id)}`, toBody());
@@ -314,9 +317,11 @@ export function Conversion({ canWrite = true }: { canWrite?: boolean }) {
     } catch (e) {
       toast.error(e instanceof Error ? e.message : "保存失败");
     }
+    finally { mutation.finish(); }
   }
 
   async function toggleRule(rule: ConversionRule) {
+    if (!canWrite || !mutation.start()) return;
     try {
       await apiPost(`/conversions/${encodeURIComponent(rule.id)}/${rule.enabled ? "disable" : "enable"}`);
       toast.success(rule.enabled ? `已停用「${rule.name}」` : `已启用「${rule.name}」`);
@@ -324,10 +329,12 @@ export function Conversion({ canWrite = true }: { canWrite?: boolean }) {
     } catch (e) {
       toast.error(e instanceof Error ? e.message : "操作失败");
     }
+    finally { mutation.finish(); }
   }
 
   async function doDelete() {
     if (!del) return;
+    if (!canWrite || !mutation.start()) return;
     try {
       await apiDelete(`/conversions/${encodeURIComponent(del.id)}`);
       setDel(null);
@@ -336,6 +343,7 @@ export function Conversion({ canWrite = true }: { canWrite?: boolean }) {
     } catch (e) {
       toast.error(e instanceof Error ? e.message : "删除失败");
     }
+    finally { mutation.finish(); }
   }
 
   return (
@@ -420,7 +428,7 @@ export function Conversion({ canWrite = true }: { canWrite?: boolean }) {
                       <TableCell>{r.successRate}</TableCell>
                       <TableCell className="text-right">
                         <div className="flex justify-end gap-1">
-                          <Button variant="ghost" size="icon" className="size-7" title={r.enabled ? "停用" : "启用"} disabled={!canWrite} onClick={() => toggleRule(r)}>{r.enabled ? <Pause className="size-3.5" /> : <Play className="size-3.5" />}</Button>
+                          <Button variant="ghost" size="icon" className="size-7" title={r.enabled ? "停用" : "启用"} disabled={mutation.busy || !canWrite} onClick={() => toggleRule(r)}>{r.enabled ? <Pause className="size-3.5" /> : <Play className="size-3.5" />}</Button>
                           <Button variant="ghost" size="icon" className="size-7" title="编辑" disabled={!canWrite} onClick={() => openEdit(r)}><Pencil className="size-3.5" /></Button>
                           <Button variant="ghost" size="icon" className="size-7 text-red-600" title="删除" disabled={!canWrite} onClick={() => setDel(r)}><Trash2 className="size-3.5" /></Button>
                         </div>
@@ -504,7 +512,7 @@ export function Conversion({ canWrite = true }: { canWrite?: boolean }) {
           </div>
           <SheetFooter className="flex-row justify-end gap-2">
             <Button variant="outline" onClick={() => setDrawer((d) => ({ ...d, open: false }))}>取消</Button>
-            <Button onClick={save} disabled={!form.id || !form.name || !form.sourcePoint || !form.targetTransport}>保存并生效</Button>
+            <Button onClick={save} disabled={mutation.busy || !form.id || !form.name || !form.sourcePoint || !form.targetTransport}>保存并生效</Button>
           </SheetFooter>
         </SheetContent>
       </Sheet>
@@ -517,7 +525,7 @@ export function Conversion({ canWrite = true }: { canWrite?: boolean }) {
           </DialogHeader>
           <DialogFooter>
             <Button variant="outline" onClick={() => setDel(null)}>取消</Button>
-            <Button variant="destructive" onClick={doDelete}>确认删除</Button>
+            <Button disabled={mutation.busy} variant="destructive" onClick={doDelete}>确认删除</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>

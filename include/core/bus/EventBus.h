@@ -23,9 +23,10 @@ struct BusStats {
 
 // EventBus is owned by Core; lifetime ends with Core. Publish is thread-safe
 // and may be called from any thread; handlers run synchronously on the
-// publisher's thread. This is a Qt-free type (the dispatch is std::function +
-// std::type_index + mutex); the Qt assembly layer owns any thread-hopping it
-// needs (it posts to its own QObject, not to the bus).
+// publisher's thread and may run concurrently for different publications.
+// Dispatch reads an immutable subscription snapshot without taking the
+// subscription mutex or allocating a delivery list. Cancellation does not
+// wait for callbacks already acquired by publishers.
 class CORE_EXPORT EventBus {
 public:
     EventBus();

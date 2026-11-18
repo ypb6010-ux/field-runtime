@@ -90,7 +90,7 @@ AsioMqttClient::AsioMqttClient(gateway_asio::io_context& io,
                                MqttNorthboundConfig config)
     : m_io(&io)
     , m_config(std::move(config))
-    , m_socket(io)
+    , m_socket(std::make_shared<gateway_asio::ip::tcp::socket>(io))
     , m_resolver(io)
     , m_pingTimer(std::make_unique<gateway_asio::steady_timer>(io))
     , m_reconnectTimer(std::make_unique<gateway_asio::steady_timer>(io))
@@ -102,6 +102,7 @@ AsioMqttClient::AsioMqttClient(gateway_asio::io_context& io,
 }
 
 AsioMqttClient::~AsioMqttClient() {
+    m_lifetime.reset();
     stop();
 }
 
@@ -118,13 +119,13 @@ void AsioMqttClient::stop() {
     m_waitingPingResponse = false;
     ++m_generation;
     m_pending.clear();
-    failWriteQueue();
-    failInflight();
     if (m_pingTimer) m_pingTimer->cancel();
     if (m_reconnectTimer) m_reconnectTimer->cancel();
     if (m_connectTimer) m_connectTimer->cancel();
     m_resolver.cancel();
     closeSocket();
+    failWriteQueue();
+    failInflight();
 }
 
 void AsioMqttClient::publish(std::string topic, std::string payload, int qos) {
@@ -147,7 +148,7 @@ bool AsioMqttClient::publishTracked(std::string topic,
                                     std::string payload,
                                     int qos,
                                     std::function<void(bool)> done) {
-    if (!m_started || !m_connected || !m_socket.is_open()) return false;
+    if (!m_started || !m_connected || !m_socket->is_open()) return false;
     qos = (qos > 0) ? 1 : 0;
     if (qos == 0) {
         // QoS0: 没有 broker 确认, done 在 socket 写出后回调(旧语义).
@@ -186,13 +187,16 @@ MqttNorthboundConfig const& AsioMqttClient::config() const {
 void AsioMqttClient::connect() {
     if (!m_started) return;
     auto const generation = ++m_generation;
+    auto const life = std::weak_ptr<int>(m_lifetime);
     m_connected = false;
     m_waitingPingResponse = false;
     closeSocket();
+    m_socket = std::make_shared<gateway_asio::ip::tcp::socket>(*m_io);
+    auto socket = m_socket;
     m_connectTimer->expires_after(std::chrono::seconds(10));
     m_connectTimer->async_wait(
-        [this, generation](gateway_error_code const& ec) {
-            if (!ec && m_started && generation == m_generation
+        [this, life, generation](gateway_error_code const& ec) {
+            if (!ec && !life.expired() && m_started && generation == m_generation
                 && !m_connected) {
                 scheduleReconnect();
             }
@@ -201,23 +205,23 @@ void AsioMqttClient::connect() {
     m_resolver.async_resolve(
         m_config.host,
         std::to_string(m_config.port),
-        [this, generation](gateway_error_code const& ec,
+        [this, life, generation, socket](gateway_error_code const& ec,
                gateway_asio::ip::tcp::resolver::results_type endpoints) {
-            if (!m_started || generation != m_generation) return;
+            if (life.expired() || !m_started || generation != m_generation) return;
             if (ec) {
                 scheduleReconnect();
                 return;
             }
-            gateway_asio::async_connect(m_socket, endpoints,
-                [this, generation](gateway_error_code const& connectEc,
+            gateway_asio::async_connect(*socket, endpoints,
+                [this, life, generation, socket](gateway_error_code const& connectEc,
                        gateway_asio::ip::tcp::endpoint const&) {
-                    if (!m_started || generation != m_generation) return;
+                    if (life.expired() || !m_started || generation != m_generation) return;
                     if (connectEc) {
                         scheduleReconnect();
                         return;
                     }
                     sendConnect();
-                    readPacketType();
+                    if (generation == m_generation) readPacketType();
                 });
         });
 }
@@ -231,7 +235,7 @@ void AsioMqttClient::onConnected() {
     if (!m_config.commandTopicPrefix.empty()) {
         auto prefix = m_config.commandTopicPrefix;
         while (!prefix.empty() && prefix.back() == '/') prefix.pop_back();
-        (void)writePacket(buildSubscribe(nextPacketId(), prefix + "/+/+"));
+        (void)writePacket(buildSubscribe(nextPacketId(), prefix + "/+/+/+"));
     }
     if (m_connectedCallback) m_connectedCallback();
     schedulePing();
@@ -239,9 +243,11 @@ void AsioMqttClient::onConnected() {
 
 void AsioMqttClient::readPacketType() {
     auto byte = std::make_shared<std::uint8_t>(0);
-    gateway_asio::async_read(m_socket, gateway_asio::buffer(byte.get(), 1),
-        [this, byte](gateway_error_code const& ec, std::size_t) {
-            if (!m_started) return;
+    auto socket = m_socket;
+    gateway_asio::async_read(*socket, gateway_asio::buffer(byte.get(), 1),
+        [this, life = std::weak_ptr<int>(m_lifetime), generation = m_generation, socket, byte]
+        (gateway_error_code const& ec, std::size_t) {
+            if (life.expired() || !m_started || generation != m_generation) return;
             if (ec) {
                 failAndReconnect();
                 return;
@@ -254,10 +260,12 @@ void AsioMqttClient::readRemainingLength(std::uint8_t packetType,
                                          std::uint32_t value,
                                          int multiplier) {
     auto byte = std::make_shared<std::uint8_t>(0);
-    gateway_asio::async_read(m_socket, gateway_asio::buffer(byte.get(), 1),
-        [this, byte, packetType, value, multiplier](gateway_error_code const& ec,
+    auto socket = m_socket;
+    gateway_asio::async_read(*socket, gateway_asio::buffer(byte.get(), 1),
+        [this, life = std::weak_ptr<int>(m_lifetime), generation = m_generation,
+         socket, byte, packetType, value, multiplier](gateway_error_code const& ec,
                                                     std::size_t) {
-            if (!m_started) return;
+            if (life.expired() || !m_started || generation != m_generation) return;
             if (ec) {
                 failAndReconnect();
                 return;
@@ -282,20 +290,23 @@ void AsioMqttClient::readRemainingLength(std::uint8_t packetType,
 void AsioMqttClient::readPacketBody(std::uint8_t packetType,
                                     std::uint32_t remainingLength) {
     auto body = std::make_shared<std::vector<std::uint8_t>>(remainingLength);
+    auto const generation = m_generation;
     if (remainingLength == 0) {
         handlePacket(packetType, *body);
-        readPacketType();
+        if (generation == m_generation) readPacketType();
         return;
     }
-    gateway_asio::async_read(m_socket, gateway_asio::buffer(*body),
-        [this, packetType, body](gateway_error_code const& ec, std::size_t) {
-            if (!m_started) return;
+    auto socket = m_socket;
+    gateway_asio::async_read(*socket, gateway_asio::buffer(*body),
+        [this, life = std::weak_ptr<int>(m_lifetime), generation, socket, packetType, body]
+        (gateway_error_code const& ec, std::size_t) {
+            if (life.expired() || !m_started || generation != m_generation) return;
             if (ec) {
                 failAndReconnect();
                 return;
             }
             handlePacket(packetType, *body);
-            readPacketType();
+            if (generation == m_generation) readPacketType();
         });
 }
 
@@ -326,14 +337,18 @@ void AsioMqttClient::handlePublish(
     std::size_t pos = 2 + topicSize;
     auto const qos = (packetType >> 1) & 0x03;
     std::uint16_t packetId = 0;
-    if (qos > 0) {
+    if (qos > 1) return;
+    if (qos == 1) {
         if (pos + 2 > body.size()) return;
         packetId = std::uint16_t((body[pos] << 8) | body[pos + 1]);
+        if (packetId == 0) return;
         pos += 2;
     }
     std::string topic(body.begin() + 2, body.begin() + 2 + topicSize);
     std::vector<std::uint8_t> payload(body.begin() + pos, body.end());
-    if (m_messageCallback) m_messageCallback(std::move(topic), std::move(payload));
+    // Retained commands are not live requests; acknowledge without executing.
+    if ((packetType & 1u) == 0 && m_messageCallback)
+        m_messageCallback(std::move(topic), std::move(payload));
     if (qos == 1) {
         (void)writePacket({0x40, 0x02, std::uint8_t(packetId >> 8),
                            std::uint8_t(packetId & 0xFF)});
@@ -392,8 +407,9 @@ void AsioMqttClient::schedulePing() {
     if (!m_started || !m_connected || !m_pingTimer) return;
     int const period = std::max(1, m_config.keepaliveS / 2);
     m_pingTimer->expires_after(std::chrono::seconds(period));
-    m_pingTimer->async_wait([this](gateway_error_code const& ec) {
-        if (!ec) sendPing();
+    m_pingTimer->async_wait([this, life = std::weak_ptr<int>(m_lifetime), generation = m_generation]
+                           (gateway_error_code const& ec) {
+        if (!ec && !life.expired() && generation == m_generation) sendPing();
     });
 }
 
@@ -404,15 +420,17 @@ void AsioMqttClient::scheduleReconnect() {
     m_writing = false;
     m_waitingPingResponse = false;
     m_resolver.cancel();
+    if (m_pingTimer) m_pingTimer->cancel();
     if (m_connectTimer) m_connectTimer->cancel();
+    closeSocket();
     failWriteQueue();
     failInflight();
-    closeSocket();
     auto const delay = m_reconnectDelayMs;
     m_reconnectDelayMs = std::min(m_reconnectDelayMs * 2, 10000);
     m_reconnectTimer->expires_after(std::chrono::milliseconds(delay));
-    m_reconnectTimer->async_wait([this](gateway_error_code const& ec) {
-        if (!ec) connect();
+    m_reconnectTimer->async_wait([this, life = std::weak_ptr<int>(m_lifetime), generation = m_generation]
+                                (gateway_error_code const& ec) {
+        if (!ec && !life.expired() && generation == m_generation) connect();
     });
 }
 
@@ -438,12 +456,13 @@ void AsioMqttClient::flushPending() {
 
 bool AsioMqttClient::writePacket(std::vector<std::uint8_t> packet,
                                  std::function<void(bool)> done) {
-    if (!m_started || !m_socket.is_open() || packet.empty()
+    if (!m_started || !m_socket->is_open() || packet.empty()
         || packet.size() > kMaxPacketSize
         || m_writeQueue.size() >= kMaxQueuedWrites) {
         return false;
     }
-    m_writeQueue.push_back(PacketWrite{std::move(packet), std::move(done)});
+    m_writeQueue.push_back(PacketWrite{
+        std::make_shared<std::vector<std::uint8_t>>(std::move(packet)), std::move(done)});
     if (!m_writing) startWrite();
     return true;
 }
@@ -457,31 +476,32 @@ void AsioMqttClient::failWriteQueue() {
 }
 
 void AsioMqttClient::startWrite() {
-    if (!m_started || m_writing || m_writeQueue.empty() || !m_socket.is_open()) return;
+    if (!m_started || m_writing || m_writeQueue.empty() || !m_socket->is_open()) return;
     m_writing = true;
-    auto& item = m_writeQueue.front();
-    gateway_asio::async_write(m_socket, gateway_asio::buffer(item.packet),
-        [this](gateway_error_code const& ec, std::size_t) {
+    auto packet = m_writeQueue.front().packet;
+    auto socket = m_socket;
+    gateway_asio::async_write(*socket, gateway_asio::buffer(*packet),
+        [this, life = std::weak_ptr<int>(m_lifetime), generation = m_generation, socket, packet]
+        (gateway_error_code const& ec, std::size_t) {
+            if (life.expired() || generation != m_generation) return;
             m_writing = false;
             if (ec) {
                 if (m_started) failAndReconnect();
                 return;
             }
-            if (!m_writeQueue.empty() && m_writeQueue.front().done) {
-                m_writeQueue.front().done(true);
-            }
-            if (!m_writeQueue.empty()) m_writeQueue.pop_front();
-            startWrite();
+            auto done = std::move(m_writeQueue.front().done);
+            m_writeQueue.pop_front();
+            if (done) done(true);
+            if (generation == m_generation) startWrite();
         });
 }
 
 void AsioMqttClient::closeSocket() {
     gateway_error_code ignored;
-    if (m_socket.is_open()) {
-        m_socket.shutdown(gateway_asio::ip::tcp::socket::shutdown_both, ignored);
-        m_socket.close(ignored);
+    if (m_socket->is_open()) {
+        m_socket->shutdown(gateway_asio::ip::tcp::socket::shutdown_both, ignored);
+        m_socket->close(ignored);
     }
-    m_socket = gateway_asio::ip::tcp::socket(*m_io);
 }
 
 } // namespace core::gateway

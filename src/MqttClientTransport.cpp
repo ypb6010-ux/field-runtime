@@ -28,6 +28,7 @@
 #include "core/sched/SerialScheduler.h"
 
 #include "QtThreadInvoke.h"
+#include "QtConnectionState.h"
 #include "TransportStatusTracker.h"
 
 namespace core::transport {
@@ -112,6 +113,7 @@ public:
             statusTracker.update(
                 effective,
                 effective == ConnectionState::Error ? error : std::string{});
+            state.markReported();
             if (effective == ConnectionState::Connected
                 && prev != ConnectionState::Connected) {
                 // A clean-session reconnect discards broker-side
@@ -145,6 +147,7 @@ public:
             setLastError(message);
             state.store(ConnectionState::Error, std::memory_order_release);
             statusTracker.update(ConnectionState::Error, message);
+            state.markReported();
         });
         QObject::connect(client, &QMqttClient::messageReceived, client,
             [this](QByteArray const& payload, QMqttTopicName const& topic) {
@@ -202,7 +205,7 @@ public:
     QMqttClient*                                       client = nullptr;
     QTimer*                                            reconnectTimer = nullptr;
     std::atomic_bool                                   autoReconnect{false};
-    std::atomic<ConnectionState>                       state{ConnectionState::Disconnected};
+    detail::QtConnectionState                         state;
     mutable std::mutex                                 errorMtx;
     std::string                                        lastError;
     mutable std::mutex                                  cacheMtx;
@@ -225,41 +228,68 @@ sched::RequestScheduler& MqttClientTransport::scheduler() { return *m_impl->sche
 
 std::expected<void, std::string>
 MqttClientTransport::connect() {
+    return connect(std::stop_token{});
+}
+
+std::expected<void, std::string>
+MqttClientTransport::connect(std::stop_token cancel) {
     if (QThread::currentThread() == m_impl->client->thread()) {
         return std::unexpected(
             std::string("connect() cannot block the MQTT worker thread"));
     }
-    m_impl->setLastError({});
-    m_impl->clearCache();
-    m_impl->state.store(ConnectionState::Connecting,
-                        std::memory_order_release);
-    m_impl->statusTracker.update(ConnectionState::Connecting);
-    detail::invokeBlocking(m_impl->client, [this] {
-        m_impl->client->connectToHost();
-    });
+    std::unique_lock attempt(m_impl->state.attemptMutex, std::try_to_lock);
+    if (!attempt) return std::unexpected("connection already in progress");
+    if (cancel.stop_requested()) return std::unexpected("connection cancelled");
+    if (state() == ConnectionState::Connected) return {};
 
-    auto const deadline = std::chrono::steady_clock::now()
+    auto const deadline = detail::QtConnectionState::Clock::now()
                         + std::chrono::milliseconds(m_impl->cfg.connectTimeoutMs);
-    while (std::chrono::steady_clock::now() < deadline) {
-        auto s = state();
-        if (s == ConnectionState::Connected) {
-            armReconnectIfConfigured();
-            return std::expected<void, std::string>{};
-        }
-        if (s == ConnectionState::Error) {
-            armReconnectIfConfigured();
-            return std::expected<void, std::string>(
-                std::unexpect, m_impl->getLastError());
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    auto const pending = std::make_shared<std::atomic_bool>(true);
+    auto const started = std::make_shared<std::atomic_bool>(false);
+    if (!detail::invokeQueued(m_impl->client, [this, pending, started, cancel, deadline] {
+        if (!pending->load(std::memory_order_acquire) || cancel.stop_requested()
+            || detail::QtConnectionState::Clock::now() >= deadline) return;
+        m_impl->setLastError({});
+        m_impl->clearCache();
+        m_impl->state.store(ConnectionState::Connecting, std::memory_order_release);
+        m_impl->statusTracker.update(ConnectionState::Connecting);
+        m_impl->state.markReported();
+        started->store(true, std::memory_order_release);
+        m_impl->client->connectToHost();
+    })) {
+        auto const message = "connection dispatch failed";
+        m_impl->state.store(ConnectionState::Error, std::memory_order_release);
+        m_impl->statusTracker.update(ConnectionState::Error, message);
+        m_impl->state.markReported();
+        return std::unexpected(message);
     }
-    auto const error = m_impl->getLastError();
-    auto const message =
-        error.empty() ? std::string("MQTT connect timeout") : error;
-    m_impl->state.store(ConnectionState::Error, std::memory_order_release);
-    m_impl->statusTracker.update(ConnectionState::Error, message);
+
+    auto const observed = m_impl->state.waitUntil(cancel, deadline, [started](ConnectionState state) {
+        return started->load(std::memory_order_acquire) && detail::connectFinished(state);
+    });
+    pending->store(false, std::memory_order_release);
+    if (cancel.stop_requested()) {
+        detail::invokeQueued(m_impl->client, [this] { disconnect(); });
+        return std::unexpected("connection cancelled");
+    }
+    if (!observed) {
+        // Cancel the underlying attempt on its owning thread before a later
+        // connect/auto-reconnect can start. No waiter or stack data is captured.
+        detail::invokeQueued(m_impl->client, [this] {
+            m_impl->client->disconnectFromHost();
+            auto const message = "connection timed out";
+            m_impl->setLastError(message);
+            m_impl->state.store(ConnectionState::Error, std::memory_order_release);
+            m_impl->statusTracker.update(ConnectionState::Error, message);
+            m_impl->state.markReported();
+        });
+    }
     armReconnectIfConfigured();
-    return std::unexpected(message);
+    if (observed == ConnectionState::Connected) return {};
+    if (!observed) return std::unexpected("connection timed out");
+    auto message = m_impl->getLastError();
+    if (message.empty()) message = "MQTT connect failed";
+    return std::unexpected(std::move(message));
 }
 
 void MqttClientTransport::disconnect() {
@@ -273,6 +303,7 @@ void MqttClientTransport::disconnect() {
     m_impl->state.store(ConnectionState::Disconnected,
                         std::memory_order_release);
     m_impl->statusTracker.update(ConnectionState::Disconnected);
+    m_impl->state.markReported();
 }
 
 void MqttClientTransport::armReconnectIfConfigured() {
@@ -283,7 +314,8 @@ void MqttClientTransport::armReconnectIfConfigured() {
     }
     auto* impl = m_impl.get();
     int const intervalMs = m_impl->cfg.reconnectIntervalMs;
-    detail::invokeBlocking(impl->client, [impl, intervalMs] {
+    detail::invokeQueued(impl->client, [impl, intervalMs] {
+        if (!impl->autoReconnect.load(std::memory_order_acquire)) return;
         if (impl->reconnectTimer) {
             if (!impl->reconnectTimer->isActive()) {
                 impl->reconnectTimer->start();
@@ -357,7 +389,9 @@ WriteResult MqttClientTransport::writeBatch(WriteBatch const& batch) {
         result.errorMessage = "not connected";
         return result;
     }
-    detail::invokeBlocking(m_impl->client, [this, &batch, &result] {
+    auto dispatched = detail::callBefore<WriteResult>(
+        m_impl->client, QDeadlineTimer(m_impl->cfg.requestTimeoutMs, Qt::PreciseTimer),
+        [this, batch](WriteResult& result) {
         for (int i = 0; i < batch.values.size(); ++i) {
             QString const topic = m_impl->topicForAddress(batch.startAddress + i);
             QByteArray const payload = QByteArray::number(batch.values.at(i));
@@ -372,7 +406,8 @@ WriteResult MqttClientTransport::writeBatch(WriteBatch const& batch) {
         }
         result.ok = true;
     });
-    return result;
+    if (dispatched) return std::move(*dispatched);
+    return {false, "MQTT write dispatch timeout"};
 }
 
 // Async publish — post to the client thread with QueuedConnection so the caller
@@ -435,6 +470,12 @@ TransportStatus       MqttClientTransport::status() const {
 sched::RequestScheduler& MqttClientTransport::scheduler() { return *m_impl->scheduler; }
 
 std::expected<void, std::string> MqttClientTransport::connect() {
+    return connect(std::stop_token{});
+}
+
+std::expected<void, std::string>
+MqttClientTransport::connect(std::stop_token cancel) {
+    if (cancel.stop_requested()) return std::unexpected("connection cancelled");
     auto const message =
         std::string("MqttClientTransport disabled (CORE_BUILD_MQTT_QT=OFF)");
     m_impl->state.store(ConnectionState::Error, std::memory_order_release);

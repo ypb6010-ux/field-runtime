@@ -17,6 +17,7 @@ import type {
   WsState,
 } from "../live";
 import { STALE_THRESHOLD_S } from "../live";
+import { isNewerPoint } from "../liveFreshness";
 import { PageHeader } from "../components/PageHeader";
 import { Button } from "../components/ui/button";
 import { DatapointDetailDrawer } from "../components/live/DatapointDetailDrawer";
@@ -40,6 +41,7 @@ interface RawDp {
   value: unknown;
   quality: string;
   ts: number;
+  revision?: number;
 }
 
 interface CatalogPoint {
@@ -137,6 +139,8 @@ export function Live({ role }: { role: Role }) {
   const pausedRef = useRef(paused);
   const catalogRef = useRef(catalog);
   const trendIdsRef = useRef(trendIds);
+  const lastSamples = useRef(new Map<string, RawDp>());
+  const refreshNumber = useRef(0);
 
   useEffect(() => {
     pausedRef.current = paused;
@@ -162,7 +166,7 @@ export function Live({ role }: { role: Role }) {
         }
         const points = [...(next[snapshot.id] ?? [])];
         const timestamp = snapshot.ts || Date.now();
-        if (points[points.length - 1]?.ts === timestamp) continue;
+        if ((points[points.length - 1]?.ts ?? -1) >= timestamp) continue;
         points.push({
           ts: timestamp,
           t: new Date(timestamp).toLocaleTimeString("zh-CN", { hour12: false }),
@@ -175,28 +179,39 @@ export function Live({ role }: { role: Role }) {
     });
   }
 
+  function mergeLive(incoming: RawDp[], currentCatalog: CatalogPoint[]) {
+    const accepted: RawDp[] = [];
+    for (const value of incoming) {
+      const previous = lastSamples.current.get(value.id);
+      if (!isNewerPoint(value, previous)) continue;
+      lastSamples.current.set(value.id, value);
+      accepted.push(value);
+    }
+    if (!accepted.length) return;
+    const byId = new Map(currentCatalog.map((point) => [point.id, point]));
+    setDatapoints((previous) => {
+      const next = new Map(previous.map((point) => [point.id, point]));
+      for (const item of accepted) next.set(item.id, toDatapoint(next.get(item.id), item, byId.get(item.id)));
+      return [...next.values()];
+    });
+    appendTrend(accepted);
+    setLastUpdate(new Date().toLocaleTimeString("zh-CN", { hour12: false }));
+  }
+
   async function refreshLatest() {
+    const current = ++refreshNumber.current;
     try {
       const [latest, nextCatalog] = await Promise.all([
         apiGet<RawDp[]>("/data/latest"),
         apiGet<CatalogPoint[]>("/data/catalog"),
       ]);
+      if (current !== refreshNumber.current) return;
       setCatalog(nextCatalog);
-      const catalogById = new Map(nextCatalog.map((point) => [point.id, point]));
-      setDatapoints((previous) => {
-        const previousById = new Map(previous.map((point) => [point.id, point]));
-        return latest.map((snapshot) =>
-          toDatapoint(
-            previousById.get(snapshot.id),
-            snapshot,
-            catalogById.get(snapshot.id),
-          ),
-        );
-      });
-      appendTrend(latest);
+      catalogRef.current = nextCatalog;
+      mergeLive(latest, nextCatalog);
       setLatestError(null);
-      setLastUpdate(new Date().toLocaleTimeString("zh-CN", { hour12: false }));
     } catch (error) {
+      if (current !== refreshNumber.current) return;
       setLatestError(error instanceof Error ? error.message : "最新数据加载失败");
     }
   }
@@ -218,21 +233,7 @@ export function Live({ role }: { role: Role }) {
         if (pausedRef.current) return;
         const incoming = (snapshot.datapoints ?? []) as RawDp[];
         if (incoming.length === 0) return;
-        const catalogById = new Map(
-          catalogRef.current.map((point) => [point.id, point]),
-        );
-        setDatapoints((previous) => {
-          const next = new Map(previous.map((point) => [point.id, point]));
-          for (const item of incoming) {
-            next.set(
-              item.id,
-              toDatapoint(next.get(item.id), item, catalogById.get(item.id)),
-            );
-          }
-          return [...next.values()];
-        });
-        appendTrend(incoming);
-        setLastUpdate(new Date().toLocaleTimeString("zh-CN", { hour12: false }));
+        mergeLive(incoming, catalogRef.current);
         setUpdateRate(incoming.length);
       },
     });

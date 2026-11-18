@@ -38,6 +38,7 @@ public:
 
     std::expected<void, std::string> connect() override;
     void disconnect() override;
+    void requestReconnect() override;
 
     sched::RequestScheduler& scheduler() override;
 
@@ -61,11 +62,15 @@ private:
     void cacheHoldingRegisters(int startAddress, core::RegisterWords const& values);
     void closePortLocked();
     void failPortAsync(std::string const& reason);
+    void scheduleReconnect();
     std::expected<void, std::string> applySerialOptions();
 
     config::TransportConfig m_cfg;
     gateway_asio::io_context* m_io = nullptr;
-    gateway_asio::serial_port m_serial;
+    std::shared_ptr<gateway_asio::serial_port> m_serial;
+    std::shared_ptr<int> m_lifetime = std::make_shared<int>(0);
+    std::atomic<std::uint64_t> m_generation{0};
+    std::unique_ptr<gateway_asio::steady_timer> m_reconnectTimer;
     std::unique_ptr<sched::RequestScheduler> m_scheduler;
     std::atomic<transport::ConnectionState> m_state{transport::ConnectionState::Disconnected};
     std::mutex m_portMtx;

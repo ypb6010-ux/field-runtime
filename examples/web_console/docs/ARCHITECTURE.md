@@ -121,7 +121,7 @@ SQLite 中的下列表是“草稿配置”：
 当前限制：
 
 - session 和登录限流是单进程内存状态，多实例需要外置；
-- WebSocket 浏览器握手通过查询参数传 token，应避免记录完整查询字符串；
+- WebSocket 握手通过权限校验后签发的一次性 ticket，不传 HTTP bearer；避免记录完整查询串；
 - Swagger UI 从 unpkg 加载资源，离线现场应改成本地静态资源；
 - 控制台的 conversion destination 当前只支持 Modbus holding register 写入；
 - 历史数据没有降采样层，大规模长期留存应接入时序数据库或分层归档。

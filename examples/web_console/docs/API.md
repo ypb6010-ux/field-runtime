@@ -10,6 +10,7 @@
 - 鉴权：`Authorization: Bearer <token>`
 - token 来源：`POST /auth/login`
 - 分页：`page` 从 0 开始；各接口会限制 `size` 上限
+- 历史查询 `/data/history` 返回 `hasMore`，按时间戳、记录 ID 降序。仅需要判断是否有下一页时，传 `include_total=false`，后端只多读取 1 行用于判断，不执行精确计数，也不返回 `total`。不传时保留原有 `total` 字段。
 - 时间：epoch milliseconds
 - 请求 body 上限：1 MiB
 
@@ -54,7 +55,8 @@ HTTP 状态码和 envelope code 同时有意义：401/403 表示会话或权限�
 
 ## WebSocket
 
-路径：`/ws/stream?token=<session-token>`。
+使用带 `data:read` 权限的 bearer 调用 `POST /api/v1/auth/ws-ticket`。
+连接 `/ws/stream?ticket=<ticket>`；票据 20 秒内仅能使用一次，不传会话 bearer。
 
 浏览器连接后发送：
 
@@ -73,7 +75,8 @@ HTTP 状态码和 envelope code 同时有意义：401/403 表示会话或权限�
 ```json
 {
   "type": "snapshot",
-  "datapoints": [{"id":"sim.temperature","value":25.2,"quality":"good","ts":1785226000000}],
+  "sequence": 42,
+  "datapoints": [{"id":"sim.temperature","value":25.2,"quality":"good","ts":1785226000000,"revision":87}],
   "transports": [{"id":"plc","kind":"modbus_tcp_client","state":"connected"}]
 }
 ```
