@@ -1288,9 +1288,15 @@ private:
     using DpById = std::map<std::string, std::shared_ptr<dp::Datapoint>>;
 
     std::function<void(bus::WriteCompleted const&)> writeFeedback(RuntimeGraph& graph) {
-        return [this, access = graph.access](bus::WriteCompleted const& result) {
+        // Feedback is copied into async requests. Share the log state for this writer.
+        auto circuitOpenLogged = std::make_shared<std::atomic_bool>(false);
+        return [this, access = graph.access, circuitOpenLogged](bus::WriteCompleted const& result) {
             if (!access->active.load(std::memory_order_acquire)) return;
-            if (result.kind != sched::ResultKind::Ok
+            bool const circuitOpen = result.kind == sched::ResultKind::CircuitOpen;
+            bool const repeatedCircuitOpen =
+                circuitOpenLogged->exchange(circuitOpen, std::memory_order_relaxed) && circuitOpen;
+            if (!repeatedCircuitOpen
+                && result.kind != sched::ResultKind::Ok
                 && result.kind != sched::ResultKind::Superseded) {
                 m_logger->logf(log::LogLevel::Warn, "command", result.moduleId,
                     result.errorMessage,
